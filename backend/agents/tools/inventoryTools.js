@@ -12,6 +12,8 @@
 //
 // NULL SAFETY: All optional params use anyOf:[type, null].
 
+import { getOrgId } from '../../tenantContext.js'
+
 export const inventoryTools = [
   {
     name: 'get_low_stock_items',
@@ -29,6 +31,7 @@ export const inventoryTools = [
       required: [],
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const threshold = (args.threshold != null) ? args.threshold : 10
       const rows = await db.query(
         `SELECT t.than_id, t.fabric_type, t.color, t.design,
@@ -37,10 +40,10 @@ export const inventoryTools = [
                 t.cost_per_meter, t.selling_price
          FROM   thans t
          JOIN   products p ON p.product_id = t.product_id
-         WHERE  t.remaining_stock < ? AND t.status != 'sold'
+         WHERE  t.remaining_stock < ? AND t.status != 'sold' AND t.organization_id = ?
          ORDER  BY t.remaining_stock ASC
          LIMIT  50`,
-        [threshold]
+        [threshold, orgId]
       )
       return { low_stock_items: rows, threshold, count: rows.length }
     },
@@ -65,6 +68,7 @@ export const inventoryTools = [
       required: []
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const speed = args.movement_speed || 'both'
       let speedCondition = `t.movement_speed IN ('dead', 'slow')`
       if (speed === 'dead') speedCondition = `t.movement_speed = 'dead'`
@@ -80,10 +84,12 @@ export const inventoryTools = [
          JOIN   products p ON p.product_id = t.product_id
          WHERE  ${speedCondition}
            AND  t.remaining_stock > 0
+           AND  t.organization_id = ?
          ORDER  BY
            CASE t.movement_speed WHEN 'dead' THEN 0 ELSE 1 END,
            days_idle DESC
-         LIMIT  50`
+         LIMIT  50`,
+        [orgId]
       )
       return { dead_stock_items: rows, count: rows.length, filter: speed }
     },
@@ -96,6 +102,7 @@ export const inventoryTools = [
       'Use for a high-level inventory overview or when asked "what do we have in stock?"',
     parameters: { type: 'object', properties: {}, required: [] },
     execute: async (_args, db) => {
+      const orgId = getOrgId(1)
       const rows = await db.query(
         `SELECT p.category,
                 COUNT(t.than_id)              AS bale_count,
@@ -104,9 +111,10 @@ export const inventoryTools = [
                 ROUND(AVG(t.cost_per_meter), 2) AS avg_cost_price
          FROM   thans t
          JOIN   products p ON p.product_id = t.product_id
-         WHERE  t.status != 'sold'
+         WHERE  t.status != 'sold' AND t.organization_id = ?
          GROUP  BY p.category
-         ORDER  BY total_stock DESC`
+         ORDER  BY total_stock DESC`,
+        [orgId]
       )
       return { category_summary: rows }
     },
@@ -125,6 +133,7 @@ export const inventoryTools = [
       required: ['search_term'],
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const term = `%${args.search_term}%`
       const rows = await db.query(
         `SELECT t.than_id, t.fabric_type, t.color, t.design,
@@ -135,11 +144,13 @@ export const inventoryTools = [
          FROM   thans t
          JOIN   products p ON p.product_id = t.product_id
          WHERE  (p.product_name LIKE ? OR p.category LIKE ?
-              OR t.fabric_type LIKE ? OR t.color LIKE ? OR t.design LIKE ?)
-           AND  t.status != 'sold'
+              OR t.fabric_type LIKE ? OR t.color LIKE ? OR t.design LIKE ?
+              OR t.than_code LIKE ?)
+           AND  t.status NOT IN ('sold', 'sold_out')
+           AND  t.organization_id = ?
          ORDER  BY t.remaining_stock DESC
          LIMIT  30`,
-        [term, term, term, term, term]
+        [term, term, term, term, term, term, orgId]
       )
       return { results: rows, search_term: args.search_term, count: rows.length }
     },
@@ -165,6 +176,7 @@ export const inventoryTools = [
       required: [],
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const limit = (args.limit != null) ? args.limit : 20
       if (args.than_id != null) {
         const rows = await db.query(
@@ -173,10 +185,10 @@ export const inventoryTools = [
            FROM   inventory_movements im
            JOIN   thans t    ON t.than_id    = im.than_id
            JOIN   products p ON p.product_id = t.product_id
-           WHERE  im.than_id = ?
+           WHERE  im.than_id = ? AND im.organization_id = ?
            ORDER  BY im.movement_date DESC
            LIMIT  ?`,
-          [args.than_id, limit]
+          [args.than_id, orgId, limit]
         )
         return { movements: rows, than_id: args.than_id }
       }
@@ -186,9 +198,10 @@ export const inventoryTools = [
          FROM   inventory_movements im
          JOIN   thans t    ON t.than_id    = im.than_id
          JOIN   products p ON p.product_id = t.product_id
+         WHERE  im.organization_id = ?
          ORDER  BY im.movement_date DESC
          LIMIT  ?`,
-        [limit]
+        [orgId, limit]
       )
       return { movements: rows, count: rows.length }
     },

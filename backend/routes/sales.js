@@ -10,8 +10,13 @@ import pool from '../db.js';
 import { checkPermission } from '../middleware/checkPermission.js';
 import { del } from '../cache.js';
 import logger from '../logger.js';
+import { getOrgId } from '../tenantContext.js';
 
 const router = express.Router();
+
+function currentOrgId(req) {
+    return req.orgId || getOrgId(1);
+}
 
 // ─── DEAD_DAYS constant — single source of truth ─────────────────────────────
 // Phase 5 fix #2: was 60 here vs 90 in recalculateSpeeds — unified to 60.
@@ -25,34 +30,34 @@ export const DEAD_DAYS = 60;
 //   medium : last sale was 8–29 days ago
 //   fast   : last sale was within 7 days
 //   new    : never sold yet (no stock_out at all)
-async function refreshMovementSpeed(conn, thanId) {
+async function refreshMovementSpeed(conn, thanId, orgId) {
     const [than] = await conn.query(
-        'SELECT remaining_stock, created_at FROM thans WHERE than_id = ?',
-        [thanId]
+        'SELECT remaining_stock, created_at FROM thans WHERE than_id = ? AND organization_id = ?',
+        [thanId, orgId]
     );
     if (!than) return;
 
     const [lastOut] = await conn.query(
         `SELECT MAX(movement_date) AS last_out
          FROM inventory_movements
-         WHERE than_id = ? AND movement_type = 'stock_out'`,
-        [thanId]
+         WHERE than_id = ? AND organization_id = ? AND movement_type = 'stock_out'`,
+        [thanId, orgId]
     );
 
     const remaining = Number(than.remaining_stock);
 
     if (remaining <= 0) {
         await conn.query(
-            `UPDATE thans SET movement_speed = 'fast', status = 'sold_out' WHERE than_id = ?`,
-            [thanId]
+            `UPDATE thans SET movement_speed = 'fast', status = 'sold_out' WHERE than_id = ? AND organization_id = ?`,
+            [thanId, orgId]
         );
         return;
     }
 
     if (!lastOut?.last_out) {
         await conn.query(
-            `UPDATE thans SET movement_speed = 'new' WHERE than_id = ?`,
-            [thanId]
+            `UPDATE thans SET movement_speed = 'new' WHERE than_id = ? AND organization_id = ?`,
+            [thanId, orgId]
         );
         return;
     }
@@ -68,8 +73,8 @@ async function refreshMovementSpeed(conn, thanId) {
     else                                speed = 'fast';
 
     await conn.query(
-        'UPDATE thans SET movement_speed = ? WHERE than_id = ?',
-        [speed, thanId]
+        'UPDATE thans SET movement_speed = ? WHERE than_id = ? AND organization_id = ?',
+        [speed, thanId, orgId]
     );
 }
 
@@ -77,6 +82,7 @@ async function refreshMovementSpeed(conn, thanId) {
 router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const rows = await conn.query(
             `SELECT tx.transaction_id, tx.than_id, tx.retailer_id, tx.product_id,
@@ -87,11 +93,13 @@ router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
                     p.product_name, p.category,
                     r.shop_name, r.market_location
              FROM transactions tx
-             LEFT JOIN thans    t ON tx.than_id     = t.than_id
-             LEFT JOIN products p ON tx.product_id  = p.product_id
-             LEFT JOIN retailers r ON tx.retailer_id = r.retailer_id
+             LEFT JOIN thans    t ON tx.than_id     = t.than_id AND t.organization_id = tx.organization_id
+             LEFT JOIN products p ON tx.product_id  = p.product_id AND p.organization_id = tx.organization_id
+             LEFT JOIN retailers r ON tx.retailer_id = r.retailer_id AND r.organization_id = tx.organization_id
+             WHERE tx.organization_id = ?
              ORDER BY tx.transaction_date DESC, tx.transaction_id DESC
-             LIMIT 200`
+             LIMIT 200`,
+            [orgId]
         );
         res.json(rows);
     } catch (err) { res.status(500).json({ error: err.message }); }
@@ -111,6 +119,7 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
 
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         await conn.beginTransaction();
 
@@ -118,8 +127,8 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
         const [than] = await conn.query(
             `SELECT than_id, remaining_stock, cost_per_meter,
                     warehouse_location, product_id
-             FROM thans WHERE than_id = ?`,
-            [than_id]
+             FROM thans WHERE than_id = ? AND organization_id = ?`,
+            [than_id, orgId]
         );
         if (!than) { await conn.rollback(); return res.status(404).json({ error: 'Than not found' }); }
         if (Number(than.remaining_stock) < Number(quantity)) {
@@ -137,10 +146,11 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
         // Phase 5 fix #4: product_id column is now included in INSERT
         const result = await conn.query(
             `INSERT INTO transactions
-                (than_id, product_id, retailer_id, transaction_date,
+                (organization_id, than_id, product_id, retailer_id, transaction_date,
                  quantity, price, discount, margin, payment_status, notes)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
+                orgId,
                 than_id,
                 than.product_id || null,    // ← was missing; caused NULL product_id on all sales
                 retailer_id || null, txDate,
@@ -150,16 +160,17 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
         );
 
         await conn.query(
-            'UPDATE thans SET remaining_stock = remaining_stock - ? WHERE than_id = ?',
-            [Number(quantity), than_id]
+            'UPDATE thans SET remaining_stock = remaining_stock - ? WHERE than_id = ? AND organization_id = ?',
+            [Number(quantity), than_id, orgId]
         );
 
         await conn.query(
             `INSERT INTO inventory_movements
-                (than_id, movement_type, quantity, from_location, to_location,
+                (organization_id, than_id, movement_type, quantity, from_location, to_location,
                  reference_type, reference_id, notes, movement_date)
-             VALUES (?, 'stock_out', ?, ?, NULL, 'transaction', ?, ?, current_timestamp())`,
+             VALUES (?, ?, 'stock_out', ?, ?, NULL, 'transaction', ?, ?, current_timestamp())`,
             [
+                orgId,
                 than_id, Number(quantity),
                 than.warehouse_location || null,
                 Number(result.insertId),
@@ -167,19 +178,20 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
             ]
         );
 
-        await refreshMovementSpeed(conn, than_id);
+        await refreshMovementSpeed(conn, than_id, orgId);
 
         if (retailer_id && pStatus !== 'paid') {
             const saleTotal = Number(price) * Number(quantity) - disc;
             await conn.query(
                 `UPDATE retailers
                  SET outstanding_balance = outstanding_balance + ?
-                 WHERE retailer_id = ?`,
-                [saleTotal, retailer_id]
+                 WHERE retailer_id = ? AND organization_id = ?`,
+                [saleTotal, retailer_id, orgId]
             );
         }
 
         await conn.commit();
+        del(`t:${orgId}:dashboard`).catch(() => {});
         del('dashboard').catch(() => {});
 
         res.status(201).json({ success: true, transaction_id: Number(result.insertId), margin });

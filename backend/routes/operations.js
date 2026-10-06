@@ -14,17 +14,23 @@ import { flush } from '../cache.js';
 import { DEAD_DAYS } from './sales.js';
 import { getDeadStockDays } from './settings.js';
 import logger from '../logger.js';
+import { getOrgId } from '../tenantContext.js';
 
 const router = express.Router();
+
+function currentOrgId(req) {
+    return req.orgId || getOrgId(1);
+}
 
 // ── GET /api/thans ────────────────────────────────────────────────────────────────────────────────
 router.get('/thans',
     checkPermission('VIEW_OPERATIONS'),
     cache((req) => `thans:${JSON.stringify(req.query)}`, 30),
     async (req, res) => {
+        const orgId = currentOrgId(req);
         const { fabric_type, color, design, movement_speed, status, min_stock } = req.query;
-        const clauses = [];
-        const params  = [];
+        const clauses = ['t.organization_id = ?'];
+        const params  = [orgId];
 
         if (fabric_type)    { clauses.push('t.fabric_type    LIKE ?'); params.push(`%${fabric_type}%`); }
         if (color)          { clauses.push('t.color          LIKE ?'); params.push(`%${color}%`); }
@@ -33,7 +39,7 @@ router.get('/thans',
         if (status)         { clauses.push('t.status          = ?');  params.push(status); }
         if (min_stock)      { clauses.push('t.remaining_stock >= ?'); params.push(Number(min_stock)); }
 
-        const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+        const where = `WHERE ${clauses.join(' AND ')}`;
         let conn;
         try {
             conn = await pool.getConnection();
@@ -46,8 +52,8 @@ router.get('/thans',
                         p.product_name, p.category,
                         b.bale_code, b.arrival_date
                  FROM thans t
-                 LEFT JOIN products p ON t.product_id = p.product_id
-                 LEFT JOIN bales   b ON t.bale_id     = b.bale_id
+                 LEFT JOIN products p ON t.product_id = p.product_id AND p.organization_id = t.organization_id
+                 LEFT JOIN bales   b ON t.bale_id     = b.bale_id AND b.organization_id = t.organization_id
                  ${where}
                  ORDER BY
                     CASE t.movement_speed
@@ -78,12 +84,14 @@ router.post('/thans/:id/image', checkPermission('MANAGE_PRODUCTS'), async (req, 
         return res.status(400).json({ error: 'image_url must be a https:// URL or data:image/ URI' });
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const result = await conn.query(
-            'UPDATE thans SET image_url = ? WHERE than_id = ?',
-            [image_url.trim(), thanId]
+            'UPDATE thans SET image_url = ? WHERE than_id = ? AND organization_id = ?',
+            [image_url.trim(), thanId, orgId]
         );
-        if (Number(result.affectedRows) === 0) return res.status(404).json({ error: 'Than not found' });
+        if (Number(result.affectedRows) === 0) return res.status(404).json({ error: 'Than not found or access denied' });
+        flush(`t:${orgId}:thans:*`).catch(() => {});
         flush('thans:*').catch(() => {});
         res.json({ success: true, than_id: thanId, image_url: image_url.trim() });
     } catch (err) {
@@ -99,6 +107,7 @@ router.get('/dashboard',
     async (req, res) => {
         let conn;
         try {
+            const orgId = currentOrgId(req);
             conn = await pool.getConnection();
 
             const [summary] = await conn.query(
@@ -113,7 +122,9 @@ router.get('/dashboard',
                     COALESCE(SUM(CASE WHEN t.movement_speed = 'dead'
                         THEN t.remaining_stock * t.cost_per_meter ELSE 0 END), 0)              AS dead_stock_value
                  FROM thans t
-                 LEFT JOIN bales b ON t.bale_id = b.bale_id`
+                 LEFT JOIN bales b ON t.bale_id = b.bale_id AND b.organization_id = t.organization_id
+                 WHERE t.organization_id = ?`,
+                [orgId]
             );
 
             const categoryMovement = await conn.query(
@@ -129,14 +140,16 @@ router.get('/dashboard',
                         3
                     ) AS sell_through_rate
                  FROM thans t
-                 LEFT JOIN products p ON t.product_id = p.product_id
+                 LEFT JOIN products p ON t.product_id = p.product_id AND p.organization_id = t.organization_id
                  LEFT JOIN (
                     SELECT than_id, SUM(quantity) AS quantity, SUM(margin) AS margin
-                    FROM transactions GROUP BY than_id
+                    FROM transactions WHERE organization_id = ? GROUP BY than_id
                  ) tx ON tx.than_id = t.than_id
+                 WHERE t.organization_id = ?
                  GROUP BY COALESCE(p.category, t.fabric_type)
                  ORDER BY sold_meters DESC, realized_margin DESC
-                 LIMIT 8`
+                 LIMIT 8`,
+                [orgId, orgId]
             );
 
             const deadStock = await conn.query(
@@ -147,8 +160,8 @@ router.get('/dashboard',
                     t.warehouse_location, t.movement_speed,
                     DATEDIFF(CURDATE(), DATE(COALESCE(MAX(im.movement_date), t.created_at))) AS days_without_movement
                  FROM thans t
-                 LEFT JOIN inventory_movements im ON im.than_id = t.than_id
-                 WHERE t.remaining_stock > 0
+                 LEFT JOIN inventory_movements im ON im.than_id = t.than_id AND im.organization_id = t.organization_id
+                 WHERE t.remaining_stock > 0 AND t.organization_id = ?
                  GROUP BY
                     t.than_id, t.than_code, t.fabric_type, t.color, t.design,
                     t.remaining_stock, t.cost_per_meter, t.selling_price,
@@ -156,7 +169,8 @@ router.get('/dashboard',
                  ORDER BY
                     CASE t.movement_speed WHEN 'dead' THEN 0 WHEN 'slow' THEN 1 WHEN 'new' THEN 2 ELSE 3 END,
                     days_without_movement DESC, t.remaining_stock DESC
-                 LIMIT 15`
+                 LIMIT 15`,
+                [orgId]
             );
 
             const retailerSignals = await conn.query(
@@ -177,7 +191,7 @@ router.get('/dashboard',
                  LEFT JOIN (
                     SELECT transaction_id, retailer_id, quantity, margin,
                            (price * quantity - COALESCE(discount, 0)) AS revenue
-                    FROM transactions
+                    FROM transactions WHERE organization_id = ?
                  ) tx ON r.retailer_id = tx.retailer_id
                  LEFT JOIN (
                     SELECT retailer_id, category AS affinity_category, cat_meters AS affinity_meters
@@ -191,19 +205,21 @@ router.get('/dashboard',
                                 ORDER BY SUM(tx2.quantity) DESC
                             ) AS rn
                         FROM transactions tx2
-                        LEFT JOIN thans    t2 ON tx2.than_id    = t2.than_id
-                        LEFT JOIN products p2 ON tx2.product_id = p2.product_id
-                        WHERE tx2.retailer_id IS NOT NULL
+                        LEFT JOIN thans    t2 ON tx2.than_id    = t2.than_id AND t2.organization_id = tx2.organization_id
+                        LEFT JOIN products p2 ON tx2.product_id = p2.product_id AND p2.organization_id = tx2.organization_id
+                        WHERE tx2.retailer_id IS NOT NULL AND tx2.organization_id = ?
                         GROUP BY tx2.retailer_id, COALESCE(p2.category, t2.fabric_type)
                     ) ranked
                     WHERE rn = 1
                  ) aff ON r.retailer_id = aff.retailer_id
+                 WHERE r.organization_id = ?
                  GROUP BY
                     r.retailer_id, r.shop_name, r.market_location, r.payment_pattern,
                     r.preferred_categories, r.preferred_price_segment, r.outstanding_balance,
                     r.preferred_categories_json, aff.affinity_category, aff.affinity_meters
                  ORDER BY revenue DESC, meters_bought DESC
-                 LIMIT 8`
+                 LIMIT 8`,
+                [orgId, orgId, orgId]
             );
 
             const supplierSignals = await conn.query(
@@ -215,14 +231,16 @@ router.get('/dashboard',
                     COALESCE(SUM(tx.quantity), 0)  AS meters_sold,
                     COALESCE(SUM(tx.margin), 0)    AS realized_margin
                  FROM suppliers s
-                 LEFT JOIN bales b ON s.supplier_id = b.supplier_id
-                 LEFT JOIN thans t ON b.bale_id = t.bale_id
+                 LEFT JOIN bales b ON s.supplier_id = b.supplier_id AND b.organization_id = s.organization_id
+                 LEFT JOIN thans t ON b.bale_id = t.bale_id AND t.organization_id = s.organization_id
                  LEFT JOIN (
                     SELECT than_id, SUM(quantity) AS quantity, SUM(margin) AS margin
-                    FROM transactions GROUP BY than_id
+                    FROM transactions WHERE organization_id = ? GROUP BY than_id
                  ) tx ON t.than_id = tx.than_id
+                 WHERE s.organization_id = ? AND (IFNULL(s.is_deleted, 0) = 0)
                  GROUP BY s.supplier_id, s.supplier_name, s.quality_rating, s.delay_frequency, s.trend_alignment
-                 ORDER BY realized_margin DESC, meters_sold DESC`
+                 ORDER BY realized_margin DESC, meters_sold DESC`,
+                [orgId, orgId]
             );
 
             const seasonalRaw = await conn.query(
@@ -231,11 +249,12 @@ router.get('/dashboard',
                     DATE_FORMAT(tx.transaction_date, '%Y-%m') AS month,
                     SUM(tx.quantity)                           AS sold_meters
                  FROM transactions tx
-                 LEFT JOIN thans    t ON tx.than_id    = t.than_id
-                 LEFT JOIN products p ON tx.product_id = p.product_id
-                 WHERE tx.transaction_date >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH)
+                 LEFT JOIN thans    t ON tx.than_id    = t.than_id AND t.organization_id = tx.organization_id
+                 LEFT JOIN products p ON tx.product_id = p.product_id AND p.organization_id = tx.organization_id
+                 WHERE tx.organization_id = ? AND tx.transaction_date >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH)
                  GROUP BY COALESCE(p.category, t.fabric_type), DATE_FORMAT(tx.transaction_date, '%Y-%m')
-                 ORDER BY category, month`
+                 ORDER BY category, month`,
+                [orgId]
             );
 
             const seasonalMovement = computeRolling(seasonalRaw);
@@ -273,10 +292,11 @@ function computeRolling(rows) {
 // server.js mounts this router at /api/inventory — so Express strips that prefix.
 // The route must be /search (not /inventory/search) to match /api/inventory/search.
 router.get('/search', async (req, res) => {
+    const orgId    = currentOrgId(req);
     const q        = String(req.query.q || '').trim();
     const maxPrice = req.query.max_price ? Number(req.query.max_price) : null;
-    const params   = [];
-    const clauses  = ['t.remaining_stock > 0'];
+    const params   = [orgId];
+    const clauses  = ['t.remaining_stock > 0', 't.organization_id = ?'];
     if (q) {
         clauses.push(`(t.than_code LIKE ? OR t.fabric_type LIKE ? OR t.color LIKE ?
             OR t.design LIKE ? OR COALESCE(p.category, '') LIKE ? OR t.warehouse_location LIKE ?)`);
@@ -294,7 +314,7 @@ router.get('/search', async (req, res) => {
                     ROUND(t.selling_price - t.cost_per_meter, 2) AS margin_per_meter,
                     p.product_name, p.category
              FROM thans t
-             LEFT JOIN products p ON t.product_id = p.product_id
+             LEFT JOIN products p ON t.product_id = p.product_id AND p.organization_id = t.organization_id
              WHERE ${clauses.join(' AND ')}
              ORDER BY
                 CASE t.movement_speed
@@ -311,14 +331,18 @@ router.get('/search', async (req, res) => {
 
 // ── POST /api/admin/recalculate-speeds ─────────────────────────────────────────────────────────────
 router.post('/admin/recalculate-speeds', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
-    const updated = await recalculateSpeeds();
+    const orgId = currentOrgId(req);
+    const updated = await recalculateSpeeds(orgId);
+    flush(`t:${orgId}:thans:*`).catch(() => {});
     flush('thans:*').catch(() => {});
+    flush(`t:${orgId}:dashboard`).catch(() => {});
     flush('dashboard').catch(() => {});
     res.json({ success: true, updated });
 });
 
-export async function recalculateSpeeds() {
-    const deadDays = await getDeadStockDays();
+export async function recalculateSpeeds(explicitOrgId) {
+    const orgId = explicitOrgId !== undefined && explicitOrgId !== null ? explicitOrgId : getOrgId(1);
+    const deadDays = await getDeadStockDays(orgId);
     let conn;
     try {
         conn = await pool.getConnection();
@@ -326,11 +350,12 @@ export async function recalculateSpeeds() {
             `SELECT t.than_id, t.remaining_stock,
                     DATEDIFF(CURDATE(), DATE(COALESCE(MAX(im.movement_date), t.created_at))) AS idle_days,
                     (SELECT COUNT(*) FROM inventory_movements
-                     WHERE than_id = t.than_id AND movement_type = 'stock_out') AS sale_count
+                     WHERE than_id = t.than_id AND movement_type = 'stock_out' AND organization_id = t.organization_id) AS sale_count
              FROM thans t
-             LEFT JOIN inventory_movements im ON im.than_id = t.than_id
-             WHERE t.remaining_stock > 0
-             GROUP BY t.than_id, t.remaining_stock, t.created_at`
+             LEFT JOIN inventory_movements im ON im.than_id = t.than_id AND im.organization_id = t.organization_id
+             WHERE t.remaining_stock > 0 AND t.organization_id = ?
+             GROUP BY t.than_id, t.remaining_stock, t.created_at`,
+            [orgId]
         );
         let updated = 0;
         for (const row of thans) {
@@ -342,7 +367,7 @@ export async function recalculateSpeeds() {
             else if (idle >= 30)       speed = 'slow';
             else if (idle >= 8)        speed = 'medium';
             else                       speed = 'fast';
-            await conn.query('UPDATE thans SET movement_speed = ? WHERE than_id = ?', [speed, row.than_id]);
+            await conn.query('UPDATE thans SET movement_speed = ? WHERE than_id = ? AND organization_id = ?', [speed, row.than_id, orgId]);
             updated++;
         }
         return updated;

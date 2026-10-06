@@ -15,8 +15,13 @@ import { Router } from 'express';
 import pool from '../db.js';
 import { checkPermission } from '../middleware/checkPermission.js';
 import logger from '../logger.js';
+import { getOrgId } from '../tenantContext.js';
 
 const router = Router();
+
+function currentOrgId(req) {
+    return req.orgId || getOrgId(1);
+}
 
 const SOFT_DELETE_FILTER = `(IFNULL(s.is_deleted, 0) = 0)`;
 
@@ -30,6 +35,7 @@ const SELECT_COLS = `
 router.get('/full', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const rows = await conn.query(
             `SELECT ${SELECT_COLS},
@@ -37,11 +43,12 @@ router.get('/full', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
                     COALESCE(SUM(t.meter_length), 0)        AS total_meters,
                     COALESCE(SUM(t.remaining_stock), 0)     AS remaining_stock
              FROM suppliers s
-             LEFT JOIN bales b    ON b.supplier_id = s.supplier_id
-             LEFT JOIN thans t    ON t.bale_id     = b.bale_id
-             WHERE ${SOFT_DELETE_FILTER}
+             LEFT JOIN bales b    ON b.supplier_id = s.supplier_id AND b.organization_id = s.organization_id
+             LEFT JOIN thans t    ON t.bale_id     = b.bale_id AND t.organization_id = s.organization_id
+             WHERE s.organization_id = ? AND ${SOFT_DELETE_FILTER}
              GROUP BY s.supplier_id
-             ORDER BY s.supplier_name`
+             ORDER BY s.supplier_name`,
+            [orgId]
         );
         res.json(rows);
     } catch (err) {
@@ -53,12 +60,14 @@ router.get('/full', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
 router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const rows = await conn.query(
             `SELECT ${SELECT_COLS}
              FROM suppliers s
-             WHERE ${SOFT_DELETE_FILTER}
-             ORDER BY s.supplier_name`
+             WHERE s.organization_id = ? AND ${SOFT_DELETE_FILTER}
+             ORDER BY s.supplier_name`,
+            [orgId]
         );
         res.json(rows);
     } catch (err) {
@@ -70,12 +79,13 @@ router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
 router.get('/:id', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const [supplier] = await conn.query(
             `SELECT ${SELECT_COLS}
              FROM suppliers s
-             WHERE s.supplier_id = ? AND ${SOFT_DELETE_FILTER}`,
-            [req.params.id]
+             WHERE s.supplier_id = ? AND s.organization_id = ? AND ${SOFT_DELETE_FILTER}`,
+            [req.params.id, orgId]
         );
         if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
         res.json(supplier);
@@ -92,14 +102,16 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
     if (!supplier_name?.trim()) return res.status(400).json({ error: 'supplier_name is required' });
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const result = await conn.query(
             `INSERT INTO suppliers
-                (supplier_name, factory_name, product_specialization,
+                (organization_id, supplier_name, factory_name, product_specialization,
                  quality_rating, delay_frequency, price_range,
                  popular_categories, return_issues, trend_alignment)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
+                orgId,
                 supplier_name.trim(),
                 factory_name?.trim()           || null,
                 product_specialization?.trim() || null,
@@ -124,8 +136,9 @@ router.put('/:id', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
             popular_categories, return_issues, trend_alignment } = req.body;
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
-        await conn.query(
+        const result = await conn.query(
             `UPDATE suppliers SET
                 supplier_name          = COALESCE(?, supplier_name),
                 factory_name           = COALESCE(?, factory_name),
@@ -136,7 +149,7 @@ router.put('/:id', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
                 popular_categories     = COALESCE(?, popular_categories),
                 return_issues          = COALESCE(?, return_issues),
                 trend_alignment        = COALESCE(?, trend_alignment)
-             WHERE supplier_id = ? AND ${SOFT_DELETE_FILTER}`,
+             WHERE supplier_id = ? AND organization_id = ? AND ${SOFT_DELETE_FILTER}`,
             [
                 supplier_name          || null,
                 factory_name           || null,
@@ -148,8 +161,12 @@ router.put('/:id', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
                 return_issues          || null,
                 trend_alignment        || null,
                 req.params.id,
+                orgId,
             ]
         );
+        if (Number(result.affectedRows) === 0) {
+            return res.status(404).json({ error: 'Supplier not found or access denied' });
+        }
         res.json({ success: true });
     } catch (err) {
         logger.error({ err }, '[suppliers] PUT /:id');
@@ -160,12 +177,13 @@ router.put('/:id', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
 router.delete('/:id', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const result = await conn.query(
             `UPDATE suppliers
              SET is_deleted = 1, deleted_at = NOW(), deleted_by = ?
-             WHERE supplier_id = ? AND ${SOFT_DELETE_FILTER}`,
-            [req.user.user_id, req.params.id]
+             WHERE supplier_id = ? AND organization_id = ? AND ${SOFT_DELETE_FILTER}`,
+            [req.user.user_id, req.params.id, orgId]
         );
         if (Number(result.affectedRows) === 0) {
             return res.status(404).json({ error: 'Supplier not found or already deleted' });

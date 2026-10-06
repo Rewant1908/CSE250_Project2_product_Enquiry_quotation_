@@ -1,6 +1,8 @@
 // backend/agents/tools/quotationTools.js
 // NULL SAFETY: All optional params use anyOf:[type, null].
 
+import { getOrgId } from '../../tenantContext.js'
+
 export const quotationTools = [
   {
     name: 'list_quotations',
@@ -26,6 +28,7 @@ export const quotationTools = [
       required: []
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const limit = (args.limit != null) ? args.limit : 20
       const rows = (args.status && typeof args.status === 'string')
         ? await db.query(
@@ -36,9 +39,9 @@ export const quotationTools = [
                     c.customer_name, q.total_amount, q.status, q.created_at
              FROM quotations q
              LEFT JOIN customers c ON c.customer_id = q.customer_id
-             WHERE q.status = ?
+             WHERE q.organization_id = ? AND q.status = ?
              ORDER BY q.created_at DESC LIMIT ?`,
-            [args.status, limit]
+            [orgId, args.status, limit]
           )
         : await db.query(
             `SELECT q.quotation_id,
@@ -48,8 +51,9 @@ export const quotationTools = [
                     c.customer_name, q.total_amount, q.status, q.created_at
              FROM quotations q
              LEFT JOIN customers c ON c.customer_id = q.customer_id
+             WHERE q.organization_id = ?
              ORDER BY q.created_at DESC LIMIT ?`,
-            [limit]
+            [orgId, limit]
           )
       return { quotations: rows, count: rows.length }
     }
@@ -66,16 +70,17 @@ export const quotationTools = [
       required: ['quotation_id']
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const [q] = await db.query(
         `SELECT q.*,
                 COALESCE(q.quotation_number,
                   CONCAT('KTQ-', YEAR(q.created_at), '-', LPAD(q.quotation_id,6,'0'))
                 ) AS quotation_number,
-                c.customer_name, c.phone AS customer_phone
+                c.customer_name, c.contact_phone AS customer_phone
          FROM quotations q
          LEFT JOIN customers c ON c.customer_id = q.customer_id
-         WHERE q.quotation_id = ?`,
-        [args.quotation_id]
+         WHERE q.quotation_id = ? AND q.organization_id = ?`,
+        [args.quotation_id, orgId]
       )
       if (!q) return { error: `Quotation #${args.quotation_id} not found.` }
       const items = await db.query(
@@ -83,8 +88,8 @@ export const quotationTools = [
          FROM quotation_items qi
          JOIN thans t ON t.than_id = qi.than_id
          JOIN products p ON p.product_id = t.product_id
-         WHERE qi.quotation_id = ?`,
-        [args.quotation_id]
+         WHERE qi.quotation_id = ? AND qi.organization_id = ?`,
+        [args.quotation_id, orgId]
       )
       return { quotation: q, items, item_count: items.length }
     }
@@ -108,14 +113,15 @@ export const quotationTools = [
       required: ['quotation_id', 'status']
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const [existing] = await db.query(
-        'SELECT quotation_id, status FROM quotations WHERE quotation_id = ?',
-        [args.quotation_id]
+        'SELECT quotation_id, status FROM quotations WHERE quotation_id = ? AND organization_id = ?',
+        [args.quotation_id, orgId]
       )
       if (!existing) return { error: `Quotation #${args.quotation_id} not found.` }
       await db.query(
-        'UPDATE quotations SET status = ?, updated_at = NOW() WHERE quotation_id = ?',
-        [args.status, args.quotation_id]
+        'UPDATE quotations SET status = ?, updated_at = NOW() WHERE quotation_id = ? AND organization_id = ?',
+        [args.status, args.quotation_id, orgId]
       )
       return {
         success: true,
@@ -133,6 +139,7 @@ export const quotationTools = [
       'Use when asked about quote performance, win rate, or conversion.',
     parameters: { type: 'object', properties: {}, required: [] },
     execute: async (_args, db) => {
+      const orgId = getOrgId(1)
       const rows = await db.query(
         `SELECT
            COUNT(*)                                      AS total,
@@ -143,7 +150,9 @@ export const quotationTools = [
            ROUND(100*SUM(status='accepted')/COUNT(*),1)  AS win_rate_pct,
            ROUND(AVG(total_amount),2)                    AS avg_value,
            ROUND(SUM(CASE WHEN status='accepted' THEN total_amount ELSE 0 END),2) AS won_value
-         FROM quotations`
+         FROM quotations
+         WHERE organization_id = ?`,
+        [orgId]
       )
       return { stats: rows[0] }
     }

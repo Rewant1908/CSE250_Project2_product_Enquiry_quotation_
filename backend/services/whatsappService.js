@@ -23,6 +23,7 @@ import { runWithTools } from '../agents/runner/toolRunner.js'
 import { buildDealerTools } from '../agents/tools/dealerTools.js'
 import { get as cacheGet, set as cacheSet } from '../cache.js'
 import logger           from '../logger.js'
+import { getOrgId }     from '../tenantContext.js'
 
 // ── Constants ────────────────────────────────────────────────────────────────
 const META_API_VERSION = 'v25.0'
@@ -168,11 +169,12 @@ export function parseIntent(text) {
  * Runs the same query as GET /api/inventory/search against the DB pool directly.
  */
 export async function queryInventory(intent, db) {
+    const orgId = intent.orgId || intent.organization_id || getOrgId(1)
     const { q, max_price, color, fabric } = intent
     const searchTerm = q || [color, fabric].filter(Boolean).join(' ')
 
-    const clauses = ['t.remaining_stock > 0']
-    const params  = []
+    const clauses = ['t.remaining_stock > 0', 't.organization_id = ?']
+    const params  = [orgId]
 
     if (searchTerm) {
         clauses.push(`(
@@ -461,7 +463,8 @@ export async function appendDealerConversation(phone, role, content) {
     await cacheSet(key, trimmed, DEALER_SESSION_TTL_SECONDS)
 }
 
-export async function dealerAgentFallback(text, db, { userId, phone, shopName }) {
+export async function dealerAgentFallback(text, db, { userId, phone, shopName, orgId }) {
+    const resolvedOrgId = orgId || getOrgId(1)
     const history = await getDealerConversation(phone)
     const safeHistory = history
         .filter(h => h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string')
@@ -475,7 +478,7 @@ export async function dealerAgentFallback(text, db, { userId, phone, shopName })
                 'Never disclose other dealers\' data.',
                 'Keep answers plain text, concise, and practical.',
             ].join(' '),
-            tools: buildDealerTools(userId),
+            tools: buildDealerTools(userId, resolvedOrgId),
             userMessage: text,
             history: safeHistory,
             db,

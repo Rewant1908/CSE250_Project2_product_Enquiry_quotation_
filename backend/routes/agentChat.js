@@ -50,7 +50,7 @@ router.post('/', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
     } else {
       finalResponse = await runWithTools({
         systemPrompt: 'You are KT Impex dealer assistant. Use only tools. Never reveal another dealer\'s data. Keep answers concise.',
-        tools: buildDealerTools(req.user.user_id),
+        tools: buildDealerTools(req.user.user_id, req.user.organization_id),
         userMessage: text,
         history: fullHistory,
         db,

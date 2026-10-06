@@ -97,7 +97,7 @@ router.post('/chat', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
       })
     } else {
       const tools = requestedAgent === 'dealer'
-        ? buildDealerTools(req.user.user_id)
+        ? buildDealerTools(req.user.user_id, req.user.organization_id)
         : AGENT_TOOL_REGISTRY[requestedAgent]
       if (!tools) { emit('error', { message: `Unknown agent: ${requestedAgent}` }); return res.end() }
 

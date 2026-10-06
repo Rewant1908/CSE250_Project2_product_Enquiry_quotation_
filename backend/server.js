@@ -36,6 +36,7 @@ import quotationsRouter from './routes/quotations.js';
 import whatsappRouter   from './routes/whatsapp.js';
 import dealersRouter    from './routes/dealers.js';
 import agentChatRouter  from './routes/agentChat.js';
+import { tenantMiddleware } from './middleware/tenantMiddleware.js';
 
 // ── App ───────────────────────────────────────────────────────────────────
 const app  = express();
@@ -83,6 +84,9 @@ const authLimiter = rateLimit({
     legacyHeaders: false,
     message: { error: 'Too many authentication attempts, please try again later' },
 });
+
+// ── Multi-Tenancy Context ────────────────────────────────────────────────────
+app.use(tenantMiddleware);
 
 // ── Mount routes ─────────────────────────────────────────────────────────────
 app.use('/api/auth',                   authLimiter, authRouter);

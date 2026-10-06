@@ -6,6 +6,8 @@
 //
 // NULL SAFETY: All optional params use anyOf:[type, null].
 
+import { getOrgId } from '../../tenantContext.js'
+
 export const transactionTools = [
   {
     name: 'get_recent_transactions',
@@ -31,12 +33,13 @@ export const transactionTools = [
       required: []
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const limit = (args.limit != null) ? args.limit : 20
-      const where = []
-      const params = []
+      const where = ['tx.organization_id = ?']
+      const params = [orgId]
       if (args.retailer_id != null) { where.push('tx.retailer_id = ?'); params.push(args.retailer_id) }
       if (args.than_id     != null) { where.push('tx.than_id = ?');     params.push(args.than_id)     }
-      const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : ''
+      const whereClause = `WHERE ${where.join(' AND ')}`
       params.push(limit)
       const rows = await db.query(
         `SELECT tx.transaction_id, tx.price, tx.quantity, tx.margin,
@@ -73,15 +76,16 @@ export const transactionTools = [
       required: []
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const min = (args.min_balance != null) ? args.min_balance : 1
       const rows = await db.query(
         `SELECT r.retailer_id, r.shop_name, r.market_location,
                 r.outstanding_balance, r.payment_pattern
          FROM retailers r
-         WHERE r.outstanding_balance >= ? AND r.is_deleted = 0
+         WHERE r.outstanding_balance >= ? AND r.is_deleted = 0 AND r.organization_id = ?
          ORDER BY r.outstanding_balance DESC
          LIMIT 50`,
-        [min]
+        [min, orgId]
       )
       const total = rows.reduce((s, r) => s + Number(r.outstanding_balance), 0)
       return { retailers_with_dues: rows, count: rows.length, total_outstanding: total }
@@ -110,15 +114,16 @@ export const transactionTools = [
       required: ['retailer_id', 'amount']
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const [retailer] = await db.query(
-        'SELECT retailer_id, shop_name, outstanding_balance FROM retailers WHERE retailer_id = ? AND is_deleted = 0',
-        [args.retailer_id]
+        'SELECT retailer_id, shop_name, outstanding_balance FROM retailers WHERE retailer_id = ? AND is_deleted = 0 AND organization_id = ?',
+        [args.retailer_id, orgId]
       )
       if (!retailer) return { error: `Retailer #${args.retailer_id} not found.` }
       const newBalance = Math.max(0, Number(retailer.outstanding_balance) - Number(args.amount))
       await db.query(
-        'UPDATE retailers SET outstanding_balance = ? WHERE retailer_id = ?',
-        [newBalance, args.retailer_id]
+        'UPDATE retailers SET outstanding_balance = ? WHERE retailer_id = ? AND organization_id = ?',
+        [newBalance, args.retailer_id, orgId]
       )
       return {
         success: true,
@@ -147,6 +152,7 @@ export const transactionTools = [
       required: []
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const days = (args.days != null) ? args.days : 30
       const rows = await db.query(
         `SELECT p.category,
@@ -162,10 +168,10 @@ export const transactionTools = [
          FROM transactions tx
          JOIN thans t    ON t.than_id    = tx.than_id
          JOIN products p ON p.product_id = t.product_id
-         WHERE tx.created_at >= NOW() - INTERVAL ? DAY
+         WHERE tx.organization_id = ? AND tx.created_at >= NOW() - INTERVAL ? DAY
          GROUP BY p.category
          ORDER BY total_margin DESC`,
-        [days]
+        [orgId, days]
       )
       return { margin_analysis: rows, period_days: days }
     }

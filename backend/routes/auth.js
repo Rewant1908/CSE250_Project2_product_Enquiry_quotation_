@@ -50,13 +50,22 @@ router.post('/signup', async (req, res) => {
             const [emailExists] = await conn.query('SELECT user_id FROM users WHERE email = ?', [email]);
             if (emailExists) return res.status(409).json({ error: 'Email already registered' });
         }
+        const orgId = req.body.organization_id ? Number(req.body.organization_id) : 1;
         const password_hash = await bcrypt.hash(password, SALT_ROUNDS);
         const result = await conn.query(
-            'INSERT INTO users (username, password, email, role) VALUES (?, ?, ?, ?)',
-            [username, password_hash, email || null, 'user']
+            'INSERT INTO users (username, password, email, role, organization_id) VALUES (?, ?, ?, ?, ?)',
+            [username, password_hash, email || null, 'user', orgId]
         );
-        logger.info({ username, user_id: Number(result.insertId) }, 'New user registered');
-        res.status(201).json({ success: true, user_id: Number(result.insertId) });
+        const newUserId = Number(result.insertId);
+
+        // Record organization membership
+        await conn.query(
+            'INSERT IGNORE INTO organization_members (organization_id, user_id, role) VALUES (?, ?, ?)',
+            [orgId, newUserId, 'staff']
+        );
+
+        logger.info({ username, user_id: newUserId, org_id: orgId }, 'New user registered');
+        res.status(201).json({ success: true, user_id: newUserId, organization_id: orgId });
     } catch (err) {
         logger.error({ err: err.message, username }, 'Signup failed');
         res.status(500).json({ error: 'Signup failed. Please try again.' });
@@ -71,7 +80,7 @@ router.post('/login', async (req, res) => {
     try {
         conn = await pool.getConnection();
         const [user] = await conn.query(
-            'SELECT user_id, username, password, role FROM users WHERE username = ?', [username]
+            'SELECT user_id, username, password, role, organization_id, platform_role FROM users WHERE username = ?', [username]
         );
         if (!user) {
             await bcrypt.compare(password, DUMMY_HASH); // equalise timing
@@ -81,13 +90,43 @@ router.post('/login', async (req, res) => {
         const match = await bcrypt.compare(password, hash);
         if (!match) return res.status(401).json({ error: 'Invalid username or password' });
 
+        // Retrieve active organization membership
+        const [member] = await conn.query(`
+            SELECT om.organization_id, om.role AS org_role, o.name AS org_name, o.slug AS org_slug
+            FROM organization_members om
+            JOIN organizations o ON o.organization_id = om.organization_id
+            WHERE om.user_id = ? AND om.is_active = 1
+            LIMIT 1
+        `, [user.user_id]);
+
+        const orgId   = member?.organization_id || user.organization_id || 1;
+        const orgRole = member?.org_role || user.role;
+        const orgName = member?.org_name || 'KT Impex';
+        const orgSlug = member?.org_slug || 'kt-impex';
+
         const token = jwt.sign(
-            { user_id: user.user_id, username: user.username, role: user.role },
+            {
+                user_id: user.user_id,
+                username: user.username,
+                role: orgRole,
+                org_id: orgId,
+                org_slug: orgSlug,
+                platform_role: user.platform_role || 'user'
+            },
             JWT_SECRET,
             { expiresIn: JWT_EXPIRES, algorithm: 'HS256' }
         );
-        logger.info({ username, user_id: user.user_id, role: user.role }, 'User logged in');
-        res.json({ success: true, token, user_id: user.user_id, username: user.username, role: user.role });
+        logger.info({ username, user_id: user.user_id, role: orgRole, org_id: orgId }, 'User logged in');
+        res.json({
+            success: true,
+            token,
+            user_id: user.user_id,
+            username: user.username,
+            role: orgRole,
+            org_id: orgId,
+            org_name: orgName,
+            org_slug: orgSlug
+        });
     } catch (err) {
         logger.error({ err: err.message, username }, 'Login failed');
         res.status(500).json({ error: 'Login failed. Please try again.' });

@@ -1,6 +1,8 @@
 // backend/agents/tools/retailerTools.js
 // NULL SAFETY: All optional params use anyOf:[type, null].
 
+import { getOrgId } from '../../tenantContext.js'
+
 export const retailerTools = [
   {
     name: 'list_retailers',
@@ -29,9 +31,10 @@ export const retailerTools = [
       required: []
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const limit = (args.limit != null) ? args.limit : 20
-      const where = ['r.is_deleted = 0']
-      const params = []
+      const where = ['r.is_deleted = 0', 'r.organization_id = ?']
+      const params = [orgId]
       if (args.location && typeof args.location === 'string') {
         where.push('r.market_location LIKE ?')
         params.push(`%${args.location}%`)
@@ -66,12 +69,13 @@ export const retailerTools = [
       required: ['retailer_id']
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const rows = await db.query(
         `SELECT r.*, u.full_name AS assigned_to
          FROM retailers r
          LEFT JOIN users u ON u.user_id = r.assigned_user_id
-         WHERE r.retailer_id = ? AND r.is_deleted = 0`,
-        [args.retailer_id]
+         WHERE r.retailer_id = ? AND r.is_deleted = 0 AND r.organization_id = ?`,
+        [args.retailer_id, orgId]
       )
       if (!rows.length) return { error: `Retailer #${args.retailer_id} not found.` }
       return { retailer: rows[0] }

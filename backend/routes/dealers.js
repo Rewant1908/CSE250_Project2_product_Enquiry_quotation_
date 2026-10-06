@@ -16,22 +16,29 @@ import { Router } from 'express';
 import pool from '../db.js';
 import { checkPermission } from '../middleware/checkPermission.js';
 import logger from '../logger.js';
+import { getOrgId } from '../tenantContext.js';
 
 const router = Router();
+
+function currentOrgId(req) {
+    return req.orgId || getOrgId(1);
+}
 
 // ── GET /api/dealers/me ──────────────────────────────────────────────────────
 router.get('/me', checkPermission('VIEW_RETAILERS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const [profile] = await conn.query(
             `SELECT retailer_id, shop_name, phone_number, market_location,
                     outstanding_balance, created_at
              FROM retailers
              WHERE assigned_user_id = ?
+               AND organization_id = ?
                AND (is_deleted = 0 OR is_deleted IS NULL)
              ORDER BY created_at ASC LIMIT 1`,
-            [req.user.user_id]
+            [req.user.user_id, orgId]
         );
         res.json({ success: true, profile: profile || null });
     } catch (err) {
@@ -46,6 +53,7 @@ router.get('/me', checkPermission('VIEW_RETAILERS'), async (req, res) => {
 router.get('/cockpit/kpis', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const [[kpis]] = await conn.query(`
             SELECT
@@ -56,7 +64,7 @@ router.get('/cockpit/kpis', checkPermission('VIEW_QUOTATIONS'), async (req, res)
               SUM(status = 'declined')                         AS declined_count,
               COALESCE(SUM(CASE WHEN status = 'accepted'
                 THEN total_amount END), 0)                     AS total_accepted_value
-            FROM quotations WHERE user_id = ?`, [req.user.user_id]);
+            FROM quotations WHERE user_id = ? AND organization_id = ?`, [req.user.user_id, orgId]);
         res.json({ success: true, kpis });
     } catch (err) {
         logger.error({ err }, '[dealers] GET /cockpit/kpis');
@@ -66,10 +74,11 @@ router.get('/cockpit/kpis', checkPermission('VIEW_QUOTATIONS'), async (req, res)
 
 // ── GET /api/dealers/cockpit/receivables ─────────────────────────────────────
 // Accepted quotations with days-since-acceptance ageing buckets.
-// Scoped to this dealer's user_id only.
+// Scoped to this dealer's user_id and tenant.
 router.get('/cockpit/receivables', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const rows = await conn.query(`
             SELECT
@@ -87,9 +96,9 @@ router.get('/cockpit/receivables', checkPermission('VIEW_QUOTATIONS'), async (re
                 ELSE '90+ days'
               END AS ageing_bucket
             FROM quotations q
-            LEFT JOIN customers c ON c.customer_id = q.customer_id
-            WHERE q.user_id = ? AND q.status = 'accepted'
-            ORDER BY days_outstanding DESC`, [req.user.user_id]);
+            LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
+            WHERE q.user_id = ? AND q.organization_id = ? AND q.status = 'accepted'
+            ORDER BY days_outstanding DESC`, [req.user.user_id, orgId]);
 
         // Summary bucket totals
         const buckets = { '0-30 days': 0, '31-60 days': 0, '61-90 days': 0, '90+ days': 0 };
@@ -109,6 +118,7 @@ router.get('/cockpit/receivables', checkPermission('VIEW_QUOTATIONS'), async (re
 router.get('/cockpit/pending-orders', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const rows = await conn.query(`
             SELECT
@@ -121,10 +131,11 @@ router.get('/cockpit/pending-orders', checkPermission('VIEW_QUOTATIONS'), async 
               q.created_at,
               DATEDIFF(CURDATE(), DATE(q.created_at)) AS days_open
             FROM quotations q
-            LEFT JOIN customers c ON c.customer_id = q.customer_id
+            LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
             WHERE q.user_id = ?
+              AND q.organization_id = ?
               AND q.status IN ('draft', 'pending', 'sent')
-            ORDER BY days_open DESC`, [req.user.user_id]);
+            ORDER BY days_open DESC`, [req.user.user_id, orgId]);
         res.json({ success: true, rows });
     } catch (err) {
         logger.error({ err }, '[dealers] GET /cockpit/pending-orders');
@@ -134,11 +145,12 @@ router.get('/cockpit/pending-orders', checkPermission('VIEW_QUOTATIONS'), async 
 
 // ── GET /api/dealers/cockpit/ageing-stock ───────────────────────────────────
 // Slow + dead thans exposed as dealer offers with auto-computed discount tiers.
-// NOT scoped to user — this is shared catalogue data (same for all dealers).
+// Scoped to the current tenant organization.
 // Permission: VIEW_QUOTATIONS covers dealer/user roles.
 router.get('/cockpit/ageing-stock', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const rows = await conn.query(`
             SELECT
@@ -178,9 +190,10 @@ router.get('/cockpit/ageing-stock', checkPermission('VIEW_QUOTATIONS'), async (r
                 ), 2
               ) AS offer_price
             FROM thans t
-            LEFT JOIN products p  ON t.product_id = p.product_id
-            LEFT JOIN inventory_movements im ON im.than_id = t.than_id
+            LEFT JOIN products p  ON t.product_id = p.product_id AND p.organization_id = t.organization_id
+            LEFT JOIN inventory_movements im ON im.than_id = t.than_id AND im.organization_id = t.organization_id
             WHERE t.remaining_stock > 0
+              AND t.organization_id = ?
               AND t.movement_speed IN ('slow', 'dead')
             GROUP BY
               t.than_id, t.than_code, t.fabric_type, t.color, t.design,
@@ -190,7 +203,7 @@ router.get('/cockpit/ageing-stock', checkPermission('VIEW_QUOTATIONS'), async (r
             ORDER BY
               CASE t.movement_speed WHEN 'dead' THEN 0 ELSE 1 END,
               days_idle DESC
-            LIMIT 60`, []);
+            LIMIT 60`, [orgId]);
         res.json({ success: true, rows });
     } catch (err) {
         logger.error({ err }, '[dealers] GET /cockpit/ageing-stock');
@@ -205,6 +218,7 @@ router.get('/cockpit/ageing-stock', checkPermission('VIEW_QUOTATIONS'), async (r
 router.get('/cockpit/dispatches', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
 
         // Try full join first (requires migration_v4 tables)
@@ -227,11 +241,11 @@ router.get('/cockpit/dispatches', checkPermission('VIEW_QUOTATIONS'), async (req
               d.expected_delivery,
               d.delivery_status
             FROM quotations q
-            LEFT JOIN customers  c ON c.customer_id  = q.customer_id
-            LEFT JOIN orders     o ON o.quotation_id = q.quotation_id
-            LEFT JOIN dispatches d ON d.order_id     = o.order_id
-            WHERE q.user_id = ? AND q.status = 'accepted'
-            ORDER BY q.updated_at DESC`, [req.user.user_id]);
+            LEFT JOIN customers  c ON c.customer_id  = q.customer_id AND c.organization_id = q.organization_id
+            LEFT JOIN orders     o ON o.quotation_id = q.quotation_id AND o.organization_id = q.organization_id
+            LEFT JOIN dispatches d ON d.order_id     = o.order_id AND d.organization_id = q.organization_id
+            WHERE q.user_id = ? AND q.organization_id = ? AND q.status = 'accepted'
+            ORDER BY q.updated_at DESC`, [req.user.user_id, orgId]);
 
         res.json({ success: true, rows });
     } catch (err) {
@@ -239,6 +253,7 @@ router.get('/cockpit/dispatches', checkPermission('VIEW_QUOTATIONS'), async (req
         if (err.code === 'ER_NO_SUCH_TABLE' || err.code === 'ER_BAD_FIELD_ERROR') {
             let conn2;
             try {
+                const orgId = currentOrgId(req);
                 conn2 = await pool.getConnection();
                 const fallback = await conn2.query(`
                     SELECT
@@ -248,9 +263,9 @@ router.get('/cockpit/dispatches', checkPermission('VIEW_QUOTATIONS'), async (req
                       NULL AS order_id, NULL AS order_status,
                       NULL AS dispatch_date, NULL AS delivery_status
                     FROM quotations q
-                    LEFT JOIN customers c ON c.customer_id = q.customer_id
-                    WHERE q.user_id = ? AND q.status = 'accepted'
-                    ORDER BY q.updated_at DESC`, [req.user.user_id]);
+                    LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
+                    WHERE q.user_id = ? AND q.organization_id = ? AND q.status = 'accepted'
+                    ORDER BY q.updated_at DESC`, [req.user.user_id, orgId]);
                 return res.json({ success: true, rows: fallback, _migrationPending: true });
             } catch (e2) {
                 logger.error({ e2 }, '[dealers] GET /cockpit/dispatches fallback');
@@ -268,12 +283,14 @@ router.post('/', checkPermission('CREATE_RETAILER'), async (req, res) => {
         return res.status(400).json({ error: 'company_name is required' });
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const [existing] = await conn.query(
             `SELECT retailer_id FROM retailers
              WHERE assigned_user_id = ?
+               AND organization_id = ?
                AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1`,
-            [req.user.user_id]
+            [req.user.user_id, orgId]
         );
         if (existing) {
             await conn.query(
@@ -282,16 +299,16 @@ router.post('/', checkPermission('CREATE_RETAILER'), async (req, res) => {
                      phone_number    = COALESCE(?, phone_number),
                      market_location = COALESCE(?, market_location),
                      updated_at      = NOW()
-                 WHERE retailer_id = ?`,
+                 WHERE retailer_id = ? AND organization_id = ?`,
                 [company_name.trim(), contact_number?.trim() || null,
-                 address?.trim() || null, existing.retailer_id]
+                 address?.trim() || null, existing.retailer_id, orgId]
             );
             return res.json({ success: true, retailer_id: existing.retailer_id, action: 'updated' });
         }
         const result = await conn.query(
-            `INSERT INTO retailers (shop_name, phone_number, market_location, assigned_user_id)
-             VALUES (?, ?, ?, ?)`,
-            [company_name.trim(), contact_number?.trim() || null,
+            `INSERT INTO retailers (organization_id, shop_name, phone_number, market_location, assigned_user_id)
+             VALUES (?, ?, ?, ?, ?)`,
+            [orgId, company_name.trim(), contact_number?.trim() || null,
              address?.trim() || null, req.user.user_id]
         );
         res.status(201).json({ success: true, retailer_id: Number(result.insertId), action: 'created' });
@@ -300,5 +317,4 @@ router.post('/', checkPermission('CREATE_RETAILER'), async (req, res) => {
         res.status(500).json({ success: false, error: err.message });
     } finally { if (conn) conn.release(); }
 });
-
 export default router;

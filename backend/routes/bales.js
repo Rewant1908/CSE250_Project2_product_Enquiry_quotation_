@@ -4,8 +4,13 @@ import { checkPermission } from '../middleware/checkPermission.js';
 import { invalidate } from '../middleware/cacheMiddleware.js';
 import { cache } from '../middleware/cacheMiddleware.js';
 import { flush } from '../cache.js';
+import { getOrgId } from '../tenantContext.js';
 
 const router = express.Router();
+
+function currentOrgId(req) {
+    return req.orgId || getOrgId(1);
+}
 
 // ── POST /api/bales ───────────────────────────────────────────────────────────
 router.post('/', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard'), async (req, res) => {
@@ -24,17 +29,18 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard'), as
 
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
-        const [existing] = await conn.query('SELECT bale_id FROM bales WHERE bale_code = ?', [bale_code.trim()]);
+        const [existing] = await conn.query('SELECT bale_id FROM bales WHERE bale_code = ? AND organization_id = ?', [bale_code.trim(), orgId]);
         if (existing) return res.status(409).json({ error: 'Bale code already exists' });
 
         const result = await conn.query(
             `INSERT INTO bales
-                (bale_code, supplier_id, factory_name, arrival_date, purchase_cost,
+                (organization_id, bale_code, supplier_id, factory_name, arrival_date, purchase_cost,
                  transport_cost, total_rolls, fabric_category, purchase_invoice, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'received')`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received')`,
             [
-                bale_code.trim(), supplier_id || null, factory_name?.trim() || null,
+                orgId, bale_code.trim(), supplier_id || null, factory_name?.trim() || null,
                 arrival_date, Number(purchase_cost), Number(transport_cost || 0),
                 Number(total_rolls), fabric_category.trim(), purchase_invoice?.trim() || null
             ]
@@ -48,6 +54,7 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard'), as
 router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const rows = await conn.query(
             `SELECT b.bale_id, b.bale_code, b.arrival_date, b.fabric_category,
@@ -58,13 +65,15 @@ router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
                     COUNT(t.than_id) AS thans_created,
                     COALESCE(SUM(t.remaining_stock), 0) AS total_remaining
              FROM bales b
-             LEFT JOIN suppliers s ON b.supplier_id = s.supplier_id
-             LEFT JOIN thans t ON t.bale_id = b.bale_id
+             LEFT JOIN suppliers s ON b.supplier_id = s.supplier_id AND s.organization_id = b.organization_id
+             LEFT JOIN thans t ON t.bale_id = b.bale_id AND t.organization_id = b.organization_id
+             WHERE b.organization_id = ?
              GROUP BY
                 b.bale_id, b.bale_code, b.arrival_date, b.fabric_category,
                 b.purchase_cost, b.transport_cost, b.total_rolls, b.status,
                 b.purchase_invoice, s.supplier_name, b.factory_name
-             ORDER BY b.arrival_date DESC, b.bale_id DESC`
+             ORDER BY b.arrival_date DESC, b.bale_id DESC`,
+            [orgId]
         );
         res.json(rows);
     } catch (err) { res.status(500).json({ error: err.message }); }
@@ -78,14 +87,15 @@ router.get('/:id', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
         return res.status(400).json({ error: 'Invalid bale ID' });
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const [bale] = await conn.query(
             `SELECT b.*, s.supplier_name,
                     COALESCE(b.factory_name, s.factory_name) AS resolved_factory
              FROM bales b
-             LEFT JOIN suppliers s ON b.supplier_id = s.supplier_id
-             WHERE b.bale_id = ?`,
-            [baleId]
+             LEFT JOIN suppliers s ON b.supplier_id = s.supplier_id AND s.organization_id = b.organization_id
+             WHERE b.bale_id = ? AND b.organization_id = ?`,
+            [baleId, orgId]
         );
         if (!bale) return res.status(404).json({ error: 'Bale not found' });
         res.json(bale);
@@ -121,15 +131,16 @@ router.post('/:id/thans', checkPermission('MANAGE_PRODUCTS'), invalidate('dashbo
 
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
-        const [bale] = await conn.query('SELECT bale_id, status FROM bales WHERE bale_id = ?', [baleId]);
+        const [bale] = await conn.query('SELECT bale_id, status FROM bales WHERE bale_id = ? AND organization_id = ?', [baleId, orgId]);
         if (!bale) return res.status(404).json({ error: 'Bale not found' });
 
         await conn.beginTransaction();
         const insertedIds = [];
 
         for (const t of thans) {
-            const [dup] = await conn.query('SELECT than_id FROM thans WHERE than_code = ?', [t.than_code.trim()]);
+            const [dup] = await conn.query('SELECT than_id FROM thans WHERE than_code = ? AND organization_id = ?', [t.than_code.trim(), orgId]);
             if (dup) {
                 await conn.rollback();
                 return res.status(409).json({ error: `than_code "${t.than_code}" already exists — rolled back` });
@@ -138,12 +149,12 @@ router.post('/:id/thans', checkPermission('MANAGE_PRODUCTS'), invalidate('dashbo
             const meterLength = Number(t.meter_length);
             const result = await conn.query(
                 `INSERT INTO thans
-                    (than_code, bale_id, product_id, fabric_type, color, design, gsm,
+                    (organization_id, than_code, bale_id, product_id, fabric_type, color, design, gsm,
                      meter_length, cost_per_meter, selling_price, remaining_stock,
                      warehouse_location, movement_speed, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', 'available')`,
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', 'available')`,
                 [
-                    t.than_code.trim(), baleId, t.product_id || null,
+                    orgId, t.than_code.trim(), baleId, t.product_id || null,
                     t.fabric_type.trim(), t.color?.trim() || null, t.design?.trim() || null,
                     t.gsm ? Number(t.gsm) : null, meterLength,
                     Number(t.cost_per_meter), Number(t.selling_price), meterLength,
@@ -155,18 +166,19 @@ router.post('/:id/thans', checkPermission('MANAGE_PRODUCTS'), invalidate('dashbo
 
             await conn.query(
                 `INSERT INTO inventory_movements
-                    (than_id, movement_type, quantity, from_location, to_location,
+                    (organization_id, than_id, movement_type, quantity, from_location, to_location,
                      reference_type, reference_id, notes, movement_date)
-                 VALUES (?, 'stock_in', ?, NULL, ?, 'bale', ?, ?, current_timestamp())`,
-                [thanId, meterLength, t.warehouse_location?.trim() || null, baleId, `Breakdown from bale ${baleId}`]
+                 VALUES (?, ?, 'stock_in', ?, NULL, ?, 'bale', ?, ?, current_timestamp())`,
+                [orgId, thanId, meterLength, t.warehouse_location?.trim() || null, baleId, `Breakdown from bale ${baleId}`]
             );
         }
 
         await conn.query(
-            `UPDATE bales SET status = 'opened' WHERE bale_id = ? AND status = 'received'`,
-            [baleId]
+            `UPDATE bales SET status = 'opened' WHERE bale_id = ? AND organization_id = ? AND status = 'received'`,
+            [baleId, orgId]
         );
         await conn.commit();
+        flush(`t:${orgId}:thans:*`).catch(() => {});
         flush('thans:*').catch(() => {});
 
         res.status(201).json({ success: true, inserted: insertedIds.length, than_ids: insertedIds });
@@ -183,6 +195,7 @@ router.get('/:id/thans', checkPermission('VIEW_OPERATIONS'), async (req, res) =>
         return res.status(400).json({ error: 'Invalid bale ID' });
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const rows = await conn.query(
             `SELECT t.than_id, t.than_code, t.fabric_type, t.color, t.design,
@@ -191,10 +204,10 @@ router.get('/:id/thans', checkPermission('VIEW_OPERATIONS'), async (req, res) =>
                     t.status, p.product_name, p.category,
                     ROUND(t.selling_price - t.cost_per_meter, 2) AS margin_per_meter
              FROM thans t
-             LEFT JOIN products p ON t.product_id = p.product_id
-             WHERE t.bale_id = ?
+             LEFT JOIN products p ON t.product_id = p.product_id AND p.organization_id = t.organization_id
+             WHERE t.bale_id = ? AND t.organization_id = ?
              ORDER BY t.than_id`,
-            [baleId]
+            [baleId, orgId]
         );
         res.json(rows);
     } catch (err) { res.status(500).json({ error: err.message }); }

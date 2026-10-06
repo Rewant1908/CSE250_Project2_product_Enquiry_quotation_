@@ -1,27 +1,23 @@
 // cacheMiddleware.js — Express middleware for route-level caching
-//
-// Usage:
-//   import { cache, invalidate } from './middleware/cacheMiddleware.js'
-//
-//   // Cache a GET route for 60 seconds
-//   app.get('/api/operations/dashboard', checkPermission('VIEW_OPERATIONS'), cache('dashboard', 60), handler)
-//
-//   // Invalidate cache keys after a write
-//   app.post('/api/bales', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard', 'thans'), handler)
+// Milestone 2: Multi-tenant cache partitioning (prefixes keys with t:{orgId}:)
 
 import { get, set, del } from '../cache.js'
+import { getOrgId } from '../tenantContext.js'
+
+function resolveKey(req, keyOrFn) {
+    const raw = typeof keyOrFn === 'function' ? keyOrFn(req) : keyOrFn
+    const orgId = req.orgId || getOrgId(1)
+    return raw.startsWith('t:') ? raw : `t:${orgId}:${raw}`
+}
 
 /**
- * cache(key, ttlSeconds)
+ * cache(keyOrFn, ttlSeconds)
  * Middleware: serves cached response if available, otherwise runs the handler
- * and caches its JSON response.
- *
- * Key can include req.query values for per-query caching:
- *   cache((req) => `thans:${JSON.stringify(req.query)}`, 30)
+ * and caches its JSON response scoped to the tenant.
  */
 export function cache(keyOrFn, ttlSeconds = 60) {
     return async (req, res, next) => {
-        const key = typeof keyOrFn === 'function' ? keyOrFn(req) : keyOrFn
+        const key = resolveKey(req, keyOrFn)
 
         // Try cache first
         const cached = await get(key)
@@ -33,7 +29,6 @@ export function cache(keyOrFn, ttlSeconds = 60) {
         // Intercept res.json to cache the response
         const originalJson = res.json.bind(res)
         res.json = async (body) => {
-            // Only cache successful responses
             if (res.statusCode >= 200 && res.statusCode < 300) {
                 await set(key, body, ttlSeconds)
             }
@@ -47,17 +42,16 @@ export function cache(keyOrFn, ttlSeconds = 60) {
 
 /**
  * invalidate(...keys)
- * Middleware: deletes the specified cache keys AFTER the handler runs successfully.
- * Does NOT block the request — deletion happens in the background.
- *
- * Usage: place AFTER the route handler in the middleware chain via a response hook.
+ * Middleware: deletes the specified cache keys (scoped to the active tenant)
+ * AFTER the handler runs successfully.
  */
 export function invalidate(...keys) {
     return (req, res, next) => {
-        // Hook into response finish event so we only invalidate on success
         res.on('finish', () => {
             if (res.statusCode >= 200 && res.statusCode < 300) {
-                del(...keys).catch(() => {})
+                const orgId = req.orgId || getOrgId(1)
+                const scopedKeys = keys.map((k) => (k.startsWith('t:') ? k : `t:${orgId}:${k}`))
+                del(...scopedKeys).catch(() => {})
             }
         })
         next()

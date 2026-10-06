@@ -22,6 +22,7 @@ import { createHmac }      from 'crypto'
 import { checkPermission } from '../middleware/checkPermission.js'
 import logger              from '../logger.js'
 import pool                from '../db.js'
+import { runWithTenant, getOrgId } from '../tenantContext.js'
 import {
     parseIntent,
     queryInventory,
@@ -161,15 +162,16 @@ async function handleDealerCommand(from, dealer, text) {
     const { command, ref } = parseDealerCommand(text)
     if (!command) return false
 
+    const orgId = dealer.organization_id || getOrgId(1)
     let reply
     if (command === 'dispatch') {
-        reply = fmtDispatch(await getDealerDispatchRows(dealer.user_id, ref), ref)
+        reply = fmtDispatch(await getDealerDispatchRows(dealer.user_id, ref, orgId), ref)
     } else if (command === 'pending_orders') {
-        reply = fmtPendingOrders(await getDealerPendingOrders(dealer.user_id))
+        reply = fmtPendingOrders(await getDealerPendingOrders(dealer.user_id, orgId))
     } else if (command === 'receivables') {
-        reply = fmtReceivables(await getDealerReceivables(dealer.user_id))
+        reply = fmtReceivables(await getDealerReceivables(dealer.user_id, orgId))
     } else if (command === 'stock_offers') {
-        reply = fmtStockOffers(await getDealerStockOffers())
+        reply = fmtStockOffers(await getDealerStockOffers(orgId))
     }
 
     if (!reply) return false
@@ -177,7 +179,8 @@ async function handleDealerCommand(from, dealer, text) {
     return true
 }
 
-async function getDealerPendingOrders(userId) {
+async function getDealerPendingOrders(userId, orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
@@ -191,10 +194,11 @@ async function getDealerPendingOrders(userId) {
              FROM quotations q
              LEFT JOIN customers c ON c.customer_id = q.customer_id
              WHERE q.user_id = ?
+               AND q.organization_id = ?
                AND q.status IN ('draft', 'pending', 'sent')
              ORDER BY q.created_at DESC
              LIMIT ?`,
-            [userId, 10]
+            [userId, org, 10]
         )
     } finally {
         if (conn) {
@@ -204,7 +208,8 @@ async function getDealerPendingOrders(userId) {
     }
 }
 
-async function getDealerReceivables(userId) {
+async function getDealerReceivables(userId, orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
@@ -214,8 +219,9 @@ async function getDealerReceivables(userId) {
                 DATEDIFF(CURDATE(), DATE(q.updated_at)) AS days_outstanding
              FROM quotations q
              WHERE q.user_id = ?
+               AND q.organization_id = ?
                AND q.status = 'accepted'`,
-            [userId]
+            [userId, org]
         )
         const buckets = { current: 0, overdue_30: 0, overdue_60: 0, overdue_90: 0 }
         let total = 0
@@ -234,7 +240,8 @@ async function getDealerReceivables(userId) {
     }
 }
 
-async function getDealerStockOffers() {
+async function getDealerStockOffers(orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
@@ -268,23 +275,25 @@ async function getDealerStockOffers() {
              LEFT JOIN inventory_movements im ON im.than_id = t.than_id
              WHERE t.remaining_stock > 0
                AND t.movement_speed IN ('slow', 'dead')
+               AND t.organization_id = ?
              GROUP BY t.than_id, t.than_code, t.fabric_type, t.color, t.design,
                       t.remaining_stock, t.selling_price, t.movement_speed, t.image_url, t.created_at
              ORDER BY CASE t.movement_speed WHEN 'dead' THEN 0 ELSE 1 END,
                       DATEDIFF(CURDATE(), DATE(COALESCE(MAX(im.movement_date), t.created_at))) DESC
              LIMIT ?`,
-            [60, 25, 15, 10, 60, 0.25, 0.15, 0.10, 10]
+            [60, 25, 15, 10, 60, 0.25, 0.15, 0.10, org, 10]
         )
     } finally {
         if (conn) conn.release()
     }
 }
 
-async function getDealerDispatchRows(userId, ref) {
+async function getDealerDispatchRows(userId, ref, orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
-        const params = [userId]
+        const params = [userId, org]
         let refClause = ''
         if (ref) {
             const refDigits = String(ref).replace(/\D/g, '')
@@ -311,6 +320,7 @@ async function getDealerDispatchRows(userId, ref) {
              LEFT JOIN orders     o ON o.quotation_id = q.quotation_id
              LEFT JOIN dispatches d ON d.order_id = o.order_id
              WHERE q.user_id = ?
+               AND q.organization_id = ?
                AND q.status = 'accepted'
                ${refClause}
              ORDER BY COALESCE(d.dispatch_date, q.updated_at) DESC
@@ -387,54 +397,61 @@ export async function handleInboundAsync(body) {
             '[whatsapp] dealer identified'
         )
 
-        if (await handleDealerCommand(from, dealer, text)) {
-            return
-        }
+        await runWithTenant({
+            orgId: dealer.organization_id || 1,
+            userId: dealer.user_id,
+            role: dealer.role || 'dealer',
+        }, async () => {
+            if (await handleDealerCommand(from, dealer, text)) {
+                return
+            }
 
-        const intent = parseIntent(text)
-        logger.debug({ intent }, '[whatsapp] parsed intent')
+            const intent = parseIntent(text)
+            logger.debug({ intent }, '[whatsapp] parsed intent')
 
-        // ── Help message — fast path ──────────────────────────────────────
-        if (intent.intent === 'help') {
-            await sendWhatsAppMessage(from, formatReply([], intent))
-            return
-        }
+            // ── Help message — fast path ──────────────────────────────────────
+            if (intent.intent === 'help') {
+                await sendWhatsAppMessage(from, formatReply([], intent))
+                return
+            }
 
-        // ── Image request — fast path ─────────────────────────────────────
-        if (intent.intent === 'image_request') {
-            await handleImageRequest(from, intent.than_code)
-            return
-        }
+            // ── Image request — fast path ─────────────────────────────────────
+            if (intent.intent === 'image_request') {
+                await handleImageRequest(from, intent.than_code, dealer.organization_id || 1)
+                return
+            }
 
-        // ── Inventory search — fast path ──────────────────────────────────
-        let results = []
-        try {
-            results = await queryInventory(intent, pool)
-        } catch (err) {
-            logger.error({ err }, '[whatsapp] queryInventory failed')
-        }
+            // ── Inventory search — fast path ──────────────────────────────────
+            let results = []
+            try {
+                results = await queryInventory({ ...intent, orgId: dealer.organization_id || 1 }, pool)
+            } catch (err) {
+                logger.error({ err }, '[whatsapp] queryInventory failed')
+            }
 
-        const { confident } = confidenceCheck(results, intent)
-        if (confident) {
-            await sendWhatsAppMessage(from, formatReply(results, intent))
-            return
-        }
+            const { confident } = confidenceCheck(results, intent)
+            if (confident) {
+                await sendWhatsAppMessage(from, formatReply(results, intent))
+                return
+            }
 
-        // ── Dealer agent fallback — personalised, scoped to user_id ──────
-        logger.info({ from, user_id: dealer.user_id }, '[whatsapp] routing to dealerAgentFallback')
-        const agentReply = await dealerAgentFallback(text, pool, {
-            userId:   dealer.user_id,
-            phone:    from,
-            shopName: dealer.retailer_name || dealer.full_name || dealer.username,
+            // ── Dealer agent fallback — personalised, scoped to user_id ──────
+            logger.info({ from, user_id: dealer.user_id }, '[whatsapp] routing to dealerAgentFallback')
+            const agentReply = await dealerAgentFallback(text, pool, {
+                userId:   dealer.user_id,
+                phone:    from,
+                shopName: dealer.retailer_name || dealer.full_name || dealer.username,
+                orgId:    dealer.organization_id || 1,
+            })
+
+            if (agentReply) {
+                await sendWhatsAppMessage(from, agentReply)
+                return
+            }
+
+            // Final fallback — human salesperson
+            await fallbackToSalesperson(from, text)
         })
-
-        if (agentReply) {
-            await sendWhatsAppMessage(from, agentReply)
-            return
-        }
-
-        // Final fallback — human salesperson
-        await fallbackToSalesperson(from, text)
     }
 
     // ── Image message — image cataloging pipeline ─────────────────────────────
@@ -452,9 +469,10 @@ export async function handleInboundAsync(body) {
                 let conn
                 try {
                     conn = await pool.getConnection()
+                    const orgId = dealer ? (dealer.organization_id || 1) : 1
                     const result = await conn.query(
-                        'UPDATE thans SET image_url = ? WHERE UPPER(than_code) = ?',
-                        [imageUrl, caption]
+                        'UPDATE thans SET image_url = ? WHERE UPPER(than_code) = ? AND organization_id = ?',
+                        [imageUrl, caption, orgId]
                     )
                     const matched = Number(result.affectedRows) > 0
                     logger.info({ caption, matched }, '[whatsapp] image cataloged')
@@ -479,15 +497,16 @@ export async function handleInboundAsync(body) {
 }
 
 // ── Image request handler ─────────────────────────────────────────────────────
-async function handleImageRequest(from, thanCode) {
+async function handleImageRequest(from, thanCode, orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
         const [row] = await conn.query(
             `SELECT than_id, than_code, fabric_type, color, design,
                     remaining_stock, selling_price, image_url
-             FROM thans WHERE UPPER(than_code) = ?`,
-            [thanCode.toUpperCase()]
+             FROM thans WHERE UPPER(than_code) = ? AND organization_id = ?`,
+            [thanCode.toUpperCase(), org]
         )
         if (!row) {
             await sendWhatsAppMessage(from, `Than code "${thanCode}" not found. Please check and try again.`)

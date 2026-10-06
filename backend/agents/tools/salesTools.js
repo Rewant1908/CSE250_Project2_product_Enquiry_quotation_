@@ -11,6 +11,8 @@
 //     outstanding_balance, preferred_price_segment, is_deleted
 //   NO: name, city, phone, credit_limit, status columns
 
+import { getOrgId } from '../../tenantContext.js'
+
 export const salesTools = [
   {
     name: 'get_sales_summary',
@@ -29,6 +31,7 @@ export const salesTools = [
       required: ['period'],
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const periodMap = {
         today:        'DATE(created_at) = CURDATE()',
         this_week:    'YEARWEEK(created_at, 1) = YEARWEEK(NOW(), 1)',
@@ -45,7 +48,8 @@ export const salesTools = [
                 ROUND(AVG(price * quantity), 2)     AS avg_transaction_value,
                 ROUND(SUM(margin * quantity), 2)    AS total_margin
          FROM   transactions
-         WHERE  ${condition}`
+         WHERE  organization_id = ? AND (${condition})`,
+        [orgId]
       )
       return { period: args.period, summary: rows[0] }
     },
@@ -65,6 +69,7 @@ export const salesTools = [
       required: [],
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const limit = args.limit ?? 10
       const days  = args.days  ?? 30
       const rows = await db.query(
@@ -75,11 +80,11 @@ export const salesTools = [
          FROM   transactions tx
          JOIN   thans th ON th.than_id = tx.than_id
          JOIN   products p ON p.product_id = th.product_id
-         WHERE  tx.created_at >= NOW() - INTERVAL ? DAY
+         WHERE  tx.organization_id = ? AND tx.created_at >= NOW() - INTERVAL ? DAY
          GROUP  BY p.product_id, p.product_name, p.category
          ORDER  BY total_revenue DESC
          LIMIT  ?`,
-        [days, limit]
+        [orgId, days, limit]
       )
       return { top_products: rows, days, limit }
     },
@@ -99,6 +104,7 @@ export const salesTools = [
       required: [],
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const days  = args.days  ?? 30
       const limit = args.limit ?? 10
       const rows = await db.query(
@@ -108,11 +114,11 @@ export const salesTools = [
                 SUM(tx.quantity)                      AS total_units
          FROM   transactions tx
          JOIN   retailers r ON r.retailer_id = tx.retailer_id
-         WHERE  tx.created_at >= NOW() - INTERVAL ? DAY
+         WHERE  tx.organization_id = ? AND tx.created_at >= NOW() - INTERVAL ? DAY
          GROUP  BY r.retailer_id, r.shop_name, r.market_location
          ORDER  BY total_purchases DESC
          LIMIT  ?`,
-        [days, limit]
+        [orgId, days, limit]
       )
       return { retailer_sales: rows, days, limit }
     },
@@ -131,6 +137,7 @@ export const salesTools = [
       required: [],
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const days = args.days ?? 14
       const rows = await db.query(
         `SELECT DATE(created_at)                      AS sale_date,
@@ -138,10 +145,10 @@ export const salesTools = [
                 SUM(quantity)                         AS units_sold,
                 COUNT(*)                              AS transactions
          FROM   transactions
-         WHERE  created_at >= NOW() - INTERVAL ? DAY
+         WHERE  organization_id = ? AND created_at >= NOW() - INTERVAL ? DAY
          GROUP  BY sale_date
          ORDER  BY sale_date ASC`,
-        [days]
+        [orgId, days]
       )
       return { daily_trend: rows, days }
     },
@@ -160,16 +167,18 @@ export const salesTools = [
       required: [],
     },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const minAmount = args.min_amount ?? 0
       const rows = await db.query(
         `SELECT retailer_id, shop_name AS retailer_name,
                 market_location, outstanding_balance, payment_pattern
          FROM   retailers
-         WHERE  outstanding_balance > ?
+         WHERE  organization_id = ?
+           AND  outstanding_balance > ?
            AND  (is_deleted = 0 OR is_deleted IS NULL)
          ORDER  BY outstanding_balance DESC
          LIMIT  50`,
-        [minAmount]
+        [orgId, minAmount]
       )
       return { outstanding_payments: rows, count: rows.length }
     },

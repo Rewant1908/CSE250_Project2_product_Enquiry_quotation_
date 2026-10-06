@@ -12,6 +12,8 @@
 //     gsm, meter_length, cost_per_meter, selling_price, remaining_stock,
 //     warehouse_location, movement_speed, status
 
+import { getOrgId } from '../../tenantContext.js'
+
 export const supplierTools = [
   {
     name: 'list_suppliers',
@@ -20,6 +22,7 @@ export const supplierTools = [
       include_stock: { type: 'boolean', description: 'If true, include total thans and remaining stock via bales join. Default false.' }
     }, required: [] },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       if (args.include_stock) {
         const rows = await db.query(
           `SELECT s.supplier_id, s.supplier_name, s.factory_name, s.product_specialization,
@@ -30,9 +33,10 @@ export const supplierTools = [
            FROM suppliers s
            LEFT JOIN bales b ON b.supplier_id = s.supplier_id
            LEFT JOIN thans t ON t.bale_id     = b.bale_id
-           WHERE IFNULL(s.is_deleted, 0) = 0
+           WHERE IFNULL(s.is_deleted, 0) = 0 AND s.organization_id = ?
            GROUP BY s.supplier_id
-           ORDER BY s.supplier_name`
+           ORDER BY s.supplier_name`,
+          [orgId]
         )
         return { suppliers: rows, count: rows.length }
       }
@@ -41,8 +45,9 @@ export const supplierTools = [
                 quality_rating, delay_frequency, price_range, popular_categories,
                 return_issues, trend_alignment, created_at
          FROM suppliers
-         WHERE IFNULL(is_deleted, 0) = 0
-         ORDER BY supplier_name`
+         WHERE IFNULL(is_deleted, 0) = 0 AND organization_id = ?
+         ORDER BY supplier_name`,
+        [orgId]
       )
       return { suppliers: rows, count: rows.length }
     }
@@ -55,12 +60,14 @@ export const supplierTools = [
       supplier_id: { type: 'number', description: 'The supplier ID.' }
     }, required: ['supplier_id'] },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const rows = await db.query(
         `SELECT supplier_id, supplier_name, factory_name, product_specialization,
                 quality_rating, delay_frequency, price_range, popular_categories,
                 return_issues, trend_alignment, created_at
          FROM suppliers
-         WHERE supplier_id = ? AND IFNULL(is_deleted, 0) = 0`, [args.supplier_id]
+         WHERE supplier_id = ? AND IFNULL(is_deleted, 0) = 0 AND organization_id = ?`,
+        [args.supplier_id, orgId]
       )
       if (!rows[0]) return { error: `Supplier #${args.supplier_id} not found` }
       return { supplier: rows[0] }
@@ -83,12 +90,14 @@ export const supplierTools = [
     }, required: ['supplier_name'] },
     execute: async (args, db) => {
       if (!args.supplier_name?.trim()) return { error: 'supplier_name is required' }
+      const orgId = getOrgId(1)
       const result = await db.query(
         `INSERT INTO suppliers
-           (supplier_name, factory_name, product_specialization, quality_rating,
+           (organization_id, supplier_name, factory_name, product_specialization, quality_rating,
             delay_frequency, price_range, popular_categories, return_issues, trend_alignment)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
+          orgId,
           args.supplier_name.trim(),
           args.factory_name?.trim()           || null,
           args.product_specialization?.trim() || null,
@@ -120,9 +129,10 @@ export const supplierTools = [
       trend_alignment:        { type: 'string' }
     }, required: ['supplier_id'] },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const check = await db.query(
-        `SELECT supplier_id FROM suppliers WHERE supplier_id = ? AND IFNULL(is_deleted,0)=0`,
-        [args.supplier_id]
+        `SELECT supplier_id FROM suppliers WHERE supplier_id = ? AND IFNULL(is_deleted,0)=0 AND organization_id = ?`,
+        [args.supplier_id, orgId]
       )
       if (!check[0]) return { error: `Supplier #${args.supplier_id} not found` }
       await db.query(
@@ -136,7 +146,7 @@ export const supplierTools = [
            popular_categories     = COALESCE(?, popular_categories),
            return_issues          = COALESCE(?, return_issues),
            trend_alignment        = COALESCE(?, trend_alignment)
-         WHERE supplier_id = ? AND IFNULL(is_deleted,0)=0`,
+         WHERE supplier_id = ? AND IFNULL(is_deleted,0)=0 AND organization_id = ?`,
         [
           args.supplier_name          || null,
           args.factory_name           || null,
@@ -147,7 +157,8 @@ export const supplierTools = [
           args.popular_categories     || null,
           args.return_issues          || null,
           args.trend_alignment        || null,
-          args.supplier_id
+          args.supplier_id,
+          orgId
         ]
       )
       return { success: true, message: `Supplier #${args.supplier_id} updated.` }
@@ -162,11 +173,12 @@ export const supplierTools = [
       deleted_by:  { type: 'number', description: 'user_id performing the deletion.' }
     }, required: ['supplier_id', 'deleted_by'] },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const result = await db.query(
         `UPDATE suppliers
          SET is_deleted = 1, deleted_at = NOW(), deleted_by = ?
-         WHERE supplier_id = ? AND IFNULL(is_deleted,0)=0`,
-        [args.deleted_by, args.supplier_id]
+         WHERE supplier_id = ? AND IFNULL(is_deleted,0)=0 AND organization_id = ?`,
+        [args.deleted_by, args.supplier_id, orgId]
       )
       if (Number(result.affectedRows) === 0)
         return { error: `Supplier #${args.supplier_id} not found or already deleted` }
@@ -190,17 +202,19 @@ export const supplierTools = [
     }, required: ['bale_code', 'arrival_date', 'purchase_cost', 'total_rolls', 'fabric_category'] },
     execute: async (args, db) => {
       if (!args.bale_code?.trim()) return { error: 'bale_code is required' }
-      const dup = await db.query(`SELECT bale_id FROM bales WHERE bale_code = ?`, [args.bale_code.trim()])
+      const orgId = getOrgId(1)
+      const dup = await db.query(`SELECT bale_id FROM bales WHERE bale_code = ? AND organization_id = ?`, [args.bale_code.trim(), orgId])
       if (dup[0]) return { error: `Bale code "${args.bale_code}" already exists` }
       if (Number(args.purchase_cost) < 0) return { error: 'purchase_cost cannot be negative' }
       if (!Number.isInteger(Number(args.total_rolls)) || Number(args.total_rolls) < 1)
         return { error: 'total_rolls must be a positive integer' }
       const result = await db.query(
         `INSERT INTO bales
-           (bale_code, supplier_id, factory_name, arrival_date, purchase_cost,
+           (organization_id, bale_code, supplier_id, factory_name, arrival_date, purchase_cost,
             transport_cost, total_rolls, fabric_category, purchase_invoice, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'received')`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received')`,
         [
+          orgId,
           args.bale_code.trim(),
           args.supplier_id              || null,
           args.factory_name?.trim()     || null,
@@ -243,7 +257,8 @@ export const supplierTools = [
       }
     }, required: ['bale_id', 'thans'] },
     execute: async (args, db) => {
-      const bales = await db.query(`SELECT bale_id, status FROM bales WHERE bale_id = ?`, [args.bale_id])
+      const orgId = getOrgId(1)
+      const bales = await db.query(`SELECT bale_id, status FROM bales WHERE bale_id = ? AND organization_id = ?`, [args.bale_id, orgId])
       if (!bales[0]) return { error: `Bale #${args.bale_id} not found` }
       if (!Array.isArray(args.thans) || args.thans.length === 0)
         return { error: 'thans array must not be empty' }
@@ -264,17 +279,18 @@ export const supplierTools = [
 
       const insertedIds = []
       for (const t of args.thans) {
-        const dup = await db.query(`SELECT than_id FROM thans WHERE than_code = ?`, [t.than_code.trim()])
+        const dup = await db.query(`SELECT than_id FROM thans WHERE than_code = ? AND organization_id = ?`, [t.than_code.trim(), orgId])
         if (dup[0]) return { error: `than_code "${t.than_code}" already exists — rolled back` }
 
         const meterLength = Number(t.meter_length)
         const result = await db.query(
           `INSERT INTO thans
-             (than_code, bale_id, product_id, fabric_type, color, design, gsm,
+             (organization_id, than_code, bale_id, product_id, fabric_type, color, design, gsm,
               meter_length, cost_per_meter, selling_price, remaining_stock,
               warehouse_location, movement_speed, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', 'available')`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', 'available')`,
           [
+            orgId,
             t.than_code.trim(), args.bale_id,
             t.product_id       || null,
             t.fabric_type.trim(),
@@ -293,10 +309,11 @@ export const supplierTools = [
 
         await db.query(
           `INSERT INTO inventory_movements
-             (than_id, movement_type, quantity, from_location, to_location,
+             (organization_id, than_id, movement_type, quantity, from_location, to_location,
               reference_type, reference_id, notes, movement_date)
-           VALUES (?, 'stock_in', ?, NULL, ?, 'bale', ?, ?, current_timestamp())`,
+           VALUES (?, ?, 'stock_in', ?, NULL, ?, 'bale', ?, ?, current_timestamp())`,
           [
+            orgId,
             thanId, meterLength,
             t.warehouse_location?.trim() || null,
             args.bale_id,
@@ -306,8 +323,8 @@ export const supplierTools = [
       }
 
       await db.query(
-        `UPDATE bales SET status = 'opened' WHERE bale_id = ? AND status = 'received'`,
-        [args.bale_id]
+        `UPDATE bales SET status = 'opened' WHERE bale_id = ? AND status = 'received' AND organization_id = ?`,
+        [args.bale_id, orgId]
       )
 
       return { success: true, inserted: insertedIds.length, than_ids: insertedIds, message: `${insertedIds.length} thans created from bale #${args.bale_id}.` }
@@ -322,9 +339,10 @@ export const supplierTools = [
       limit:  { type: 'number', description: 'Max results. Default 30.' }
     }, required: [] },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const limit = args.limit ?? 30
       const whereStatus = args.status ? `AND b.status = ?` : ''
-      const params = args.status ? [args.status, limit] : [limit]
+      const params = args.status ? [orgId, args.status, limit] : [orgId, limit]
       const rows = await db.query(
         `SELECT b.bale_id, b.bale_code, b.arrival_date, b.fabric_category,
                 b.purchase_cost, b.transport_cost, b.total_rolls, b.status,
@@ -336,7 +354,7 @@ export const supplierTools = [
          FROM bales b
          LEFT JOIN suppliers s ON b.supplier_id = s.supplier_id
          LEFT JOIN thans t     ON t.bale_id     = b.bale_id
-         WHERE 1=1 ${whereStatus}
+         WHERE b.organization_id = ? ${whereStatus}
          GROUP BY b.bale_id, b.bale_code, b.arrival_date, b.fabric_category,
                   b.purchase_cost, b.transport_cost, b.total_rolls, b.status,
                   b.purchase_invoice, s.supplier_name, b.factory_name

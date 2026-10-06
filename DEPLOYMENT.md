@@ -1,6 +1,6 @@
-# KT IMPEX — Deployment Guide
+# KT IMPEX — SaaS Production Deployment Guide
 
-Full production deployment for the **backend** (Railway) and **frontend** (Vercel/Railway).
+Full production deployment guide for the **backend & background workers** (Railway) and **frontend** (Vercel).
 
 ---
 
@@ -8,200 +8,142 @@ Full production deployment for the **backend** (Railway) and **frontend** (Verce
 
 | Tool | Version | Notes |
 |------|---------|-------|
-| Node.js | ≥ 18.0.0 | Minimum for ES modules + `fileURLToPath`. Node 20 LTS recommended. |
-| MariaDB | ≥ 10.6 | Railway MariaDB plugin or self-hosted |
-| Redis | ≥ 6 | Optional — app works without it; enables response caching |
-| npm | ≥ 9 | Comes with Node 18+ |
+| Node.js | ≥ 20 LTS | Node 20 LTS recommended. |
+| MariaDB | ≥ 10.6 | Railway MariaDB plugin or managed cloud DB |
+| Redis | ≥ 7 | Required for sessions, caching, and BullMQ queue processing |
+| npm | ≥ 9 | Node package manager |
 
 ---
 
-## 1. Database Setup
+## 1. Database Migrations
 
-### Run migrations in order
+Migrations are automated, versioned, and protected by database locks.
+
+### Running Migrations
 
 ```bash
-# From project root
-cd backend
-node migrations/001_create_users.js
-node migrations/002_create_products.js
-node migrations/003_create_suppliers.js
-node migrations/004_create_bales.js
-node migrations/005_create_retailers.js
-node migrations/006_create_quotations.js
-node migrations/007_create_sales.js
-node migrations/008_create_agent_memory.js
+# Apply all pending migrations
+npm run migrate
+
+# Check migration status
+npm run migrate:status
 ```
 
-### Password reset table (Phase 4 Issue 5)
-
-Run this once on your database before enabling the forgot-password flow:
-
-```sql
-CREATE TABLE IF NOT EXISTS password_resets (
-    id         INT AUTO_INCREMENT PRIMARY KEY,
-    user_id    INT NOT NULL,
-    token      VARCHAR(64) NOT NULL UNIQUE,
-    expires_at DATETIME NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-    INDEX idx_token (token),
-    INDEX idx_user  (user_id)
-);
+On Railway, configure **Pre-deploy Command** under service settings:
+```bash
+npm run migrate
 ```
+This guarantees migrations run exactly once per deploy before new replicas receive traffic.
 
 ---
 
-## 2. Backend — Railway
+## 2. Backend — Railway Deployment
 
-### Step-by-step
+You can deploy the backend in one of two modes:
 
-1. **Create a new Railway project** → Add service → Deploy from GitHub repo
-2. **Select root directory**: `backend`
-3. **Start command**: `node server.js`
-4. **Add MariaDB plugin**: Railway dashboard → New Plugin → MariaDB
-   - Railway auto-injects `MYSQLHOST`, `MYSQLPORT`, `MYSQLUSER`, `MYSQLPASSWORD`, `MYSQLDATABASE`
-   - Your `db.js` reads `DB_HOST`, `DB_PORT` etc. — set them manually from the plugin's connection variables
+### Mode A: Single Service (Simple)
+Set `RUN_WORKER_IN_PROCESS=true`. The BullMQ queue processor, scheduled crons, and Express API all run inside the main process.
 
-### Required environment variables (Railway dashboard → Variables)
+1. **Deploy from GitHub repo**:
+   - **Root directory**: `/` (project root)
+   - **Build command**: `npm install`
+   - **Pre-deploy command**: `npm run migrate`
+   - **Start command**: `npm start`
+2. **Add Plugins**:
+   - Railway MariaDB plugin
+   - Railway Redis plugin
 
-```
+### Mode B: Scalable Multi-Service (Recommended for High Load)
+Run stateless API replicas and a dedicated background worker:
+
+1. **API Service (x N replicas)**:
+   - **Start command**: `npm start`
+   - **Env var**: `RUN_WORKER_IN_PROCESS=false`
+2. **Worker Service (x 1 replica)**:
+   - **Start command**: `npm run worker`
+   - Consumes BullMQ jobs (`whatsapp`, `maintenance`) and executes recurring schedulers.
+
+---
+
+## 3. Required Environment Variables (Railway)
+
+```env
 NODE_ENV=production
 PORT=5000
 
-# Database — copy from Railway MariaDB plugin
+# Database — from Railway MariaDB plugin
 DB_HOST=<from Railway plugin>
-DB_PORT=<from Railway plugin>
+DB_PORT=3306
 DB_USER=<from Railway plugin>
 DB_PASSWORD=<from Railway plugin>
 DB_NAME=kt_impex
+DB_POOL_SIZE=10
 
-# Auth
+# Auth (CRITICAL: must be at least 32 characters in production)
 JWT_SECRET=<generate: openssl rand -hex 32>
 JWT_EXPIRES_IN=8h
+PASSWORD_MIN_LENGTH=8
 
-# AI
-AGENT_PROVIDER=gemini
-GEMINI_API_KEY=<your Gemini API key>
-
-# CORS — your Vercel frontend URL
-ALLOWED_ORIGIN=https://your-app.vercel.app
-
-# Frontend URL (for password reset links)
-FRONTEND_URL=https://your-app.vercel.app
-
-# Redis (if using Railway Redis plugin)
+# Cache & Queues — from Railway Redis plugin
 REDIS_URL=<from Railway Redis plugin>
 CACHE_ENABLED=true
 
-# Rate limits (optional — defaults are safe for production)
-# RATE_LIMIT_GLOBAL=200
-# RATE_LIMIT_AGENTS=20
-# RATE_LIMIT_AUTH=10
+# AI Agent Keys
+AGENT_PROVIDER=gemini
+GEMINI_API_KEY=<your Gemini API key>
+
+# CORS — Approved frontend origins (comma-separated list)
+ALLOWED_ORIGINS=https://kt-impex.vercel.app
+
+# Frontend URL (used in password reset links)
+FRONTEND_URL=https://kt-impex.vercel.app
+
+# Workers
+RUN_WORKER_IN_PROCESS=true
+
+# Reverse Proxy (Railway sits behind 1 reverse proxy)
+TRUST_PROXY=1
+
+# Rate Limits (optional, defaults provided)
+RATE_LIMIT_GLOBAL=500
+RATE_LIMIT_AUTH=10
 
 # Logging
 LOG_LEVEL=info
 ```
 
-### Health check
+---
 
-After deploy, visit: `https://your-backend.up.railway.app/api/health`
+## 4. Health Checks & Probes
 
-Expected response:
-```json
-{ "api": "ok", "database": "connected", "database_name": "kt_impex" }
-```
+Railway provides health checks for zero-downtime rolling deploys:
+
+| Probe | Endpoint | Purpose |
+|---|---|---|
+| **Liveness Check** | `/health` | Returns HTTP 200 `{ status: "ok", uptime: ... }` |
+| **Readiness Check** | `/ready` | Tests connectivity to MariaDB and Redis. Returns HTTP 200 when ready, HTTP 503 if dependencies are down. |
+
+Configure Railway service **Healthcheck Path**: `/ready`
 
 ---
 
-## 3. Frontend — Vercel
+## 5. Frontend — Vercel Deployment
 
-### Step-by-step
-
-1. **Import repo** on vercel.com → set **Root Directory** to `frontend`
-2. **Framework preset**: Vite (auto-detected)
-3. **Build command**: `npm run build` (default)
-4. **Output directory**: `dist` (default)
-
-### Required environment variables (Vercel dashboard → Settings → Environment Variables)
-
-```
-VITE_API_URL=https://your-backend.up.railway.app
-```
-
-> **Important**: the variable must start with `VITE_` — Vite only exposes variables
-> with that prefix to the browser bundle. All other vars are server-side only.
-
-### Local dev proxy
-
-No `VITE_API_URL` needed in local dev. `frontend/vite.config.js` proxies
-`/api/*` → `http://localhost:5000` automatically.
+1. **Import repo** on [vercel.com](https://vercel.com)
+2. Set **Root Directory** to `frontend`
+3. **Framework preset**: Vite
+4. **Environment Variables**:
+   ```env
+   VITE_API_URL=https://your-backend.up.railway.app
+   ```
+5. Deploy.
 
 ---
 
-## 4. Install new backend dependencies
+## 6. WhatsApp Cloud API Webhooks
 
-Two packages added in Phase 4 fixes:
-
-```bash
-cd backend
-npm install express-rate-limit pino pino-pretty
-```
-
-> `pino-pretty` is a devDependency (pretty logs in dev). In production Railway
-> uses JSON mode automatically (`NODE_ENV=production`) so `pino-pretty` is
-> never required at runtime — but it's safe to install in all environments.
-
----
-
-## 5. Redis (optional but recommended)
-
-Redis is used for caching dashboard and inventory queries.
-The app runs without Redis (falls back to DB queries every time).
-
-To enable:
-1. Railway dashboard → Add Plugin → Redis
-2. Copy the `REDIS_URL` from the plugin into your environment variables
-3. Set `CACHE_ENABLED=true`
-
----
-
-## 6. Password Reset — Email Provider
-
-The `/api/forgot-password` route generates a reset token and stores it in `password_resets`.
-To actually send emails, open `backend/routes/auth.js` and replace the `TODO` block:
-
-```js
-// Example: Resend (recommended — already used in this project)
-import { Resend } from 'resend'
-const resend = new Resend(process.env.RESEND_API_KEY)
-await resend.emails.send({
-    from:    'KT Impex <no-reply@yourdomain.com>',
-    to:      email,
-    subject: 'Reset your KT Impex password',
-    html:    `<p>Reset link (expires 1 hour): <a href="${resetUrl}">${resetUrl}</a></p>`,
-})
-```
-
-Then add `RESEND_API_KEY` to your Railway environment variables.
-
----
-
-## 7. Logs
-
-In production, all backend logs are emitted as newline-delimited JSON (pino default).
-
-- **Railway**: view in the Railway dashboard → Deployments → Logs
-- **Structured fields**: every log line contains `{ level, time, agentName, durationMs, ... }`
-- **Log level**: set `LOG_LEVEL=warn` in production to reduce noise; `info` is the default
-
----
-
-## 8. Deferred Items (future phases)
-
-| Item | Phase | Notes |
-|------|-------|-------|
-| TypeScript migration | Future | Add `tsx` runner, migrate route by route |
-| Monorepo scaffold | Future | `apps/backend`, `apps/frontend`, `packages/agents` |
-| Integration tests | Future | Vitest + Supertest for routes, agent lifecycle |
-| Error monitoring | Future | Add Sentry: `npm install @sentry/node`, wrap `app.listen` |
-| Password reset email | Now-ready | Wire Resend in `auth.js` TODO block |
+1. In Meta App Dashboard, set Webhook Callback URL:
+   `https://your-backend.up.railway.app/api/whatsapp/webhook`
+2. Set Verify Token matching `WHATSAPP_VERIFY_TOKEN`.
+3. Set `WHATSAPP_APP_SECRET`, `WHATSAPP_ACCESS_TOKEN`, and `WHATSAPP_PHONE_NUMBER_ID` in Railway.
+4. Inbound messages are deduplicated using Redis and queued via BullMQ.

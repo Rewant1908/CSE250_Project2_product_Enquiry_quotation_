@@ -4,8 +4,8 @@
  * Phase 7:  /api/admin/settings route registered
  * Phase 8:  /api/whatsapp route registered + rawBody middleware for Meta signature verification
  * Phase 9:  /api/dealers route registered (dealer profile endpoints)
- * Fix: dotenv is loaded via --import ./load-env.js (see package.json start script)
- *      so all process.env vars are available before any ES module import runs.
+ * Milestone 1: Zod-validated config, auth rate limiter, /ready endpoint, BullMQ worker lifecycle,
+ *              graceful shutdown, and sanitized CORS origins.
  *
  * rawBody fix: captured via express.json({ verify }) so the stream is only consumed
  * once. The previous approach (manual stream listener before express.json) drained
@@ -17,6 +17,9 @@ import helmet        from 'helmet';
 import rateLimit     from 'express-rate-limit';
 import logger        from './logger.js';
 import pool          from './db.js';
+import config        from './config.js';
+import * as cache    from './cache.js';
+import { closeQueues } from './queue/index.js';
 
 // ── Routes ────────────────────────────────────────────────────────────────
 import authRouter       from './routes/auth.js';
@@ -36,7 +39,10 @@ import agentChatRouter  from './routes/agentChat.js';
 
 // ── App ───────────────────────────────────────────────────────────────────
 const app  = express();
-const PORT = process.env.PORT || 5000;
+const PORT = config.port;
+
+// Trust reverse proxies (Railway / Vercel / Nginx)
+app.set('trust proxy', config.trustProxy);
 
 // ── Security ───────────────────────────────────────────────────────────
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -49,22 +55,37 @@ app.use(express.json({
 app.use(express.urlencoded({ extended: true }));
 
 // ── CORS ───────────────────────────────────────────────────────────────────
-const ALLOWED = [
-    'http://localhost:5173', 'http://127.0.0.1:5173',
-    'http://localhost:5174', 'http://127.0.0.1:5174',
-    'http://localhost:3000', 'http://127.0.0.1:3000',
-    'http://127.0.0.1:5500',
-];
+const allowedOrigins = config.cors.allowedOrigins;
 app.use(cors({
-    origin: (origin, cb) => (!origin || ALLOWED.includes(origin) ? cb(null, true) : cb(new Error('CORS'))),
+    origin: (origin, cb) => {
+        if (!origin || allowedOrigins.includes(origin)) {
+            return cb(null, true);
+        }
+        logger.warn({ origin }, 'CORS blocked request');
+        return cb(new Error('CORS origin not allowed'));
+    },
     credentials: true,
 }));
 
 // ── Rate limiting ───────────────────────────────────────────────────────────
-app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 500, standardHeaders: true, legacyHeaders: false }));
+const globalLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: config.rateLimit.global,
+    standardHeaders: true,
+    legacyHeaders: false,
+});
+app.use(globalLimiter);
+
+const authLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: config.rateLimit.auth,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many authentication attempts, please try again later' },
+});
 
 // ── Mount routes ─────────────────────────────────────────────────────────────
-app.use('/api/auth',                   authRouter);
+app.use('/api/auth',                   authLimiter, authRouter);
 app.use('/api/analytics',              analyticsRouter);
 app.use('/api/bales',                  balesRouter);
 app.use('/api/quotations',             quotationsRouter);
@@ -80,17 +101,48 @@ app.use('/api/thans',                  operationsRouter);
 app.use('/api/inventory',              operationsRouter);
 app.use('/api/whatsapp',               whatsappRouter);
 app.use('/webhooks/whatsapp',          whatsappRouter);
-app.use('/api/dealers',                dealersRouter);  // Phase 9
+app.use('/api/dealers',                dealersRouter);
 app.use('/api/agents/user-chat',       agentChatRouter);
 
-// ── Health ──────────────────────────────────────────────────────────────────
-app.get('/health', (_req, res) => res.json({ status: 'ok', ts: new Date().toISOString() }));
+// ── Health & Readiness ──────────────────────────────────────────────────────
+app.get('/health', (_req, res) => res.json({
+    status: 'ok',
+    uptime: process.uptime(),
+    ts: new Date().toISOString(),
+}));
+
+app.get('/ready', async (_req, res) => {
+    const checks = { db: false, redis: false };
+    let conn;
+    try {
+        conn = await pool.getConnection();
+        await conn.query('SELECT 1');
+        checks.db = true;
+    } catch (err) {
+        logger.warn({ err: err.message }, '[ready] DB check failed');
+    } finally {
+        if (conn) conn.release();
+    }
+
+    checks.redis = cache.isReady();
+
+    const isReady = checks.db && (config.redis.cacheEnabled ? checks.redis : true);
+    const statusCode = isReady ? 200 : 503;
+    res.status(statusCode).json({
+        status: isReady ? 'ready' : 'not_ready',
+        checks,
+        ts: new Date().toISOString(),
+    });
+});
 
 // ── 404 ─────────────────────────────────────────────────────────────────────
 app.use((_req, res) => res.status(404).json({ error: 'Route not found' }));
 
-// ── Global error handler ──────────────────────────────────────────────────────────
+// ── Global error handler ─────────────────────────────────────────────────────
 app.use((err, _req, res, _next) => {
+    if (err.message === 'CORS origin not allowed') {
+        return res.status(403).json({ error: 'CORS origin not allowed' });
+    }
     logger.error({ err }, 'Unhandled error');
     res.status(500).json({ error: 'Internal server error' });
 });
@@ -101,26 +153,78 @@ async function start() {
     try {
         conn = await pool.getConnection();
         await conn.query('SELECT 1');
-    } finally { if (conn) conn.release(); }
+    } finally {
+        if (conn) conn.release();
+    }
 
-    app.listen(PORT, () => {
-        logger.info({ port: String(PORT), origins: ALLOWED }, 'KT IMPEX API started');
+    let workerHandle = null;
+    if (config.worker.inProcess && cache.isReady()) {
+        try {
+            const { startWorkers } = await import('./queue/workers.js');
+            workerHandle = await startWorkers();
+        } catch (workerErr) {
+            logger.error({ err: workerErr }, 'Failed to start in-process background worker');
+        }
+    } else {
+        // Fallback cron if worker is not in-process or Redis is unavailable
+        const { recalculateSpeeds } = await import('./routes/operations.js');
+        const { flush }             = await import('./cache.js');
+
+        setInterval(async () => {
+            try {
+                const n = await recalculateSpeeds();
+                await flush('thans:*');
+                await flush('dashboard');
+                logger.info({ updated: n }, '[cron] movement speeds recalculated');
+            } catch (err) {
+                logger.error({ err }, '[cron] recalculateSpeeds failed');
+            }
+        }, 24 * 60 * 60 * 1000);
+    }
+
+    const server = app.listen(PORT, () => {
+        logger.info({ port: String(PORT), origins: allowedOrigins }, 'KT IMPEX API started');
     });
 
-    // ── Crons ─────────────────────────────────────────────────────────────
-    const { recalculateSpeeds } = await import('./routes/operations.js');
-    const { flush }             = await import('./cache.js');
+    let shuttingDown = false;
+    async function gracefulShutdown(signal) {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        logger.info({ signal }, 'Shutting down HTTP server gracefully...');
 
-    setInterval(async () => {
-        try {
-            const n = await recalculateSpeeds();
-            await flush('thans:*');
-            await flush('dashboard');
-            logger.info({ updated: n }, '[cron] movement speeds recalculated');
-        } catch (err) {
-            logger.error({ err }, '[cron] recalculateSpeeds failed');
-        }
-    }, 24 * 60 * 60 * 1000);
+        const forceTimer = setTimeout(() => {
+            logger.error('Graceful shutdown timed out, forcing exit');
+            process.exit(1);
+        }, config.shutdownTimeoutMs);
+        forceTimer.unref();
+
+        server.close(async (err) => {
+            if (err) {
+                logger.error({ err }, 'Error closing HTTP server');
+            }
+            try {
+                if (workerHandle) {
+                    await workerHandle.close();
+                }
+                await closeQueues();
+                await pool.end();
+                await cache.quit();
+                logger.info('API server stopped cleanly');
+                process.exit(0);
+            } catch (cleanupErr) {
+                logger.error({ err: cleanupErr }, 'Error during resource cleanup');
+                process.exit(1);
+            }
+        });
+    }
+
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
-start().catch(err => { logger.error({ err }, 'Fatal startup error'); process.exit(1); });
+start().catch(err => {
+    logger.error({ err }, 'Fatal startup error');
+    process.exit(1);
+});
+
+export default app;

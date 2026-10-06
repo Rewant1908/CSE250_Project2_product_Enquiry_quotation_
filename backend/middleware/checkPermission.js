@@ -8,8 +8,11 @@
  */
 
 import jwt from 'jsonwebtoken';
+import config from '../config.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'CHANGE_ME_IN_PRODUCTION';
+// Milestone 1: no hardcoded fallback — config.js refuses to start in
+// production without a strong JWT_SECRET.
+const JWT_SECRET = config.auth.jwtSecret;
 
 const PERMISSION_ROLES = {
     // Operations / analytics — admin only
@@ -64,7 +67,7 @@ export function checkPermission(requiredPermission) {
 
         let decoded;
         try {
-            decoded = jwt.verify(token, JWT_SECRET);
+            decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
         } catch (err) {
             if (err.name === 'TokenExpiredError') {
                 return res.status(401).json({ error: 'Token expired — please log in again' });

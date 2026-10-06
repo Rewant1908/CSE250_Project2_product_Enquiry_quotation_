@@ -7,7 +7,7 @@ import { checkPermission } from '../middleware/checkPermission.js'
 import { runCoordinator } from '../agents/runner/coordinatorRunner.js'
 import { runWithTools } from '../agents/runner/toolRunner.js'
 import { buildDealerTools } from '../agents/tools/dealerTools.js'
-import { getHistory, appendToSession } from '../agents/runner/sessionStore.js'
+import { getHistory, appendMessages } from '../agents/runner/sessionStore.js'
 import { randomUUID } from 'crypto'
 import db from '../db.js'
 import logger from '../logger.js'
@@ -32,7 +32,7 @@ router.post('/', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
   const sid = sessionId || randomUUID()
 
   try {
-    const storedHistory = getHistory(sid)
+    const storedHistory = await getHistory(sid, req.user.user_id)
     const fullHistory = Array.isArray(history) && history.length
       ? history
       : (Array.isArray(storedHistory) ? storedHistory : [])
@@ -58,8 +58,10 @@ router.post('/', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
       })
     }
 
-    appendToSession(sid, 'user', text)
-    appendToSession(sid, 'assistant', finalResponse)
+    await appendMessages(sid, req.user.user_id, [
+      { role: 'user',      content: text },
+      { role: 'assistant', content: finalResponse },
+    ])
     emit('done', { response: finalResponse, sessionId: sid })
     res.end()
   } catch (err) {

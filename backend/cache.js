@@ -3,9 +3,10 @@
 // all operations are silent no-ops — the server never crashes.
 
 import Redis from 'ioredis'
+import config from './config.js'
 
-const CACHE_ENABLED = process.env.CACHE_ENABLED !== 'false'
-const REDIS_URL     = process.env.REDIS_URL || 'redis://127.0.0.1:6379'
+const CACHE_ENABLED = config.redis.cacheEnabled
+const REDIS_URL     = config.redis.url
 
 let client       = null
 let ready        = false
@@ -17,8 +18,9 @@ if (CACHE_ENABLED) {
         enableOfflineQueue:   false,
         maxRetriesPerRequest: 1,
         retryStrategy: (times) => {
-            if (times >= 3) return null   // give up silently after 3 tries
-            return Math.min(times * 300, 1000)
+            // Never give up: a transient Redis outage must not disable caching
+            // and sessions until the next deploy. Back off up to 10 s.
+            return Math.min(times * 500, 10000)
         },
     })
 
@@ -77,3 +79,26 @@ export async function flush(pattern) {
 }
 
 export const isReady = () => ready
+
+/** redisClient() — raw ioredis client when connected, else null (for atomic ops) */
+export const redisClient = () => (ready ? client : null)
+
+/**
+ * setIfAbsent(key, value, ttlSeconds) — atomic SET NX.
+ * Returns true if the key was set (first writer), false if it already existed.
+ * When Redis is unavailable returns null so callers can decide on a fallback.
+ */
+export async function setIfAbsent(key, value, ttlSeconds) {
+    if (!ready || !client) return null
+    try {
+        const res = await client.set(key, JSON.stringify(value), 'EX', ttlSeconds, 'NX')
+        return res === 'OK'
+    } catch { return null }
+}
+
+/** quit() — closes the connection (graceful shutdown / tests) */
+export async function quit() {
+    if (!client) return
+    try { await client.quit() } catch { client.disconnect() }
+    ready = false
+}

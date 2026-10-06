@@ -10,7 +10,7 @@
 //     (Resend, Nodemailer, SendGrid) without changing any other code.
 //   - reset-password validates the token, checks expiry, and updates the hash.
 //
-// Rate limiting is applied at server.js mount level (authLimiter: 10 req/min).
+// Rate limiting is applied at server.js mount level (authLimiter: RATE_LIMIT_AUTH req/min).
 
 import express  from 'express';
 import bcrypt   from 'bcrypt';
@@ -18,12 +18,18 @@ import jwt      from 'jsonwebtoken';
 import crypto   from 'crypto';
 import pool     from '../db.js';
 import logger   from '../logger.js';
+import config   from '../config.js';
 
 const router      = express.Router();
-const JWT_SECRET  = process.env.JWT_SECRET    || 'CHANGE_ME_IN_PRODUCTION';
-const JWT_EXPIRES = process.env.JWT_EXPIRES_IN || '8h';
+const JWT_SECRET  = config.auth.jwtSecret;
+const JWT_EXPIRES = config.auth.jwtExpiresIn;
 const SALT_ROUNDS = 10;
+const MIN_PASSWORD_LENGTH = config.auth.passwordMinLength;
 const emailRegex  = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Used to equalise login timing when the username does not exist
+// (prevents user enumeration via response time).
+const DUMMY_HASH = bcrypt.hashSync('timing-equaliser', SALT_ROUNDS);
 
 // Reset token TTL: 1 hour
 const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
@@ -32,7 +38,8 @@ const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 router.post('/signup', async (req, res) => {
     const { username, password, email } = req.body;
     if (!username || !password) return res.status(400).json({ error: 'username and password required' });
-    if (password.length < 4)   return res.status(400).json({ error: 'Password must be at least 4 characters' });
+    if (password.length < MIN_PASSWORD_LENGTH)
+        return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
     if (email && !emailRegex.test(email)) return res.status(400).json({ error: 'Invalid email format' });
     let conn;
     try {
@@ -52,7 +59,7 @@ router.post('/signup', async (req, res) => {
         res.status(201).json({ success: true, user_id: Number(result.insertId) });
     } catch (err) {
         logger.error({ err: err.message, username }, 'Signup failed');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Signup failed. Please try again.' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -66,7 +73,10 @@ router.post('/login', async (req, res) => {
         const [user] = await conn.query(
             'SELECT user_id, username, password, role FROM users WHERE username = ?', [username]
         );
-        if (!user) return res.status(401).json({ error: 'Invalid username or password' });
+        if (!user) {
+            await bcrypt.compare(password, DUMMY_HASH); // equalise timing
+            return res.status(401).json({ error: 'Invalid username or password' });
+        }
         const hash  = Buffer.isBuffer(user.password) ? user.password.toString() : String(user.password);
         const match = await bcrypt.compare(password, hash);
         if (!match) return res.status(401).json({ error: 'Invalid username or password' });
@@ -74,13 +84,13 @@ router.post('/login', async (req, res) => {
         const token = jwt.sign(
             { user_id: user.user_id, username: user.username, role: user.role },
             JWT_SECRET,
-            { expiresIn: JWT_EXPIRES }
+            { expiresIn: JWT_EXPIRES, algorithm: 'HS256' }
         );
         logger.info({ username, user_id: user.user_id, role: user.role }, 'User logged in');
         res.json({ success: true, token, user_id: user.user_id, username: user.username, role: user.role });
     } catch (err) {
         logger.error({ err: err.message, username }, 'Login failed');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Login failed. Please try again.' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -120,7 +130,7 @@ router.post('/forgot-password', async (req, res) => {
             [user.user_id, token, expiresAt]
         );
 
-        const resetUrl = `${process.env.FRONTEND_URL || 'http://localhost:5173'}/reset-password?token=${token}`;
+        const resetUrl = `${config.frontendUrl}/reset-password?token=${token}`;
 
         // ── TODO: replace this block with your email provider ──────────────────
         // Example with Resend (already used in this project):
@@ -135,7 +145,11 @@ router.post('/forgot-password', async (req, res) => {
         // })
         // ── END TODO ────────────────────────────────────────────────────────────
 
-        logger.info({ email, user_id: user.user_id, resetUrl }, 'Password reset token generated (email stub)');
+        // The reset URL is a live credential — never write it to production logs.
+        logger.info(
+            { email, user_id: user.user_id, ...(config.isProd ? {} : { resetUrl }) },
+            'Password reset token generated (email stub)'
+        );
         res.json({ success: true, message: 'If that email exists, a reset link has been sent.' });
     } catch (err) {
         logger.error({ err: err.message, email }, 'forgot-password failed');
@@ -149,8 +163,8 @@ router.post('/forgot-password', async (req, res) => {
 router.post('/reset-password', async (req, res) => {
     const { token, password } = req.body;
     if (!token)                  return res.status(400).json({ error: 'token required' });
-    if (!password || password.length < 4)
-        return res.status(400).json({ error: 'New password must be at least 4 characters' });
+    if (!password || password.length < MIN_PASSWORD_LENGTH)
+        return res.status(400).json({ error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters` });
 
     let conn;
     try {

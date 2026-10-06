@@ -41,17 +41,24 @@ import {
     fmtDispatch,
     fmtStockOffers,
 } from '../services/dealerMessageFormatter.js'
+import { setIfAbsent }             from '../cache.js'
+import { enqueue, QUEUES, JOBS }   from '../queue/index.js'
+import config                      from '../config.js'
 
 const router = Router()
 
 // ── Signature verification ────────────────────────────────────────────────────
 function verifySignature(rawBody, signatureHeader) {
-    if (!signatureHeader?.startsWith('sha256=')) return false
     const secret = process.env.WHATSAPP_APP_SECRET
     if (!secret) {
+        if (config.isProd) {
+            logger.error('[whatsapp] WHATSAPP_APP_SECRET not set — rejecting webhook (production)')
+            return false
+        }
         logger.warn('[whatsapp] WHATSAPP_APP_SECRET not set — skipping signature check (dev mode)')
         return true
     }
+    if (!signatureHeader?.startsWith('sha256=')) return false
     const expected = 'sha256=' + createHmac('sha256', secret)
         .update(rawBody)
         .digest('hex')
@@ -82,17 +89,44 @@ router.get('/webhook', verifyWebhookChallenge)
 
 // ── POST /api/whatsapp/webhook — inbound message handler ─────────────────────
 // Returns 200 immediately — all processing is async.
-function acceptWebhook(req, res) {
+//
+// Milestone 1:
+//   - Meta redelivers webhooks it thinks were missed. Each message id is
+//     claimed once in Redis (SET NX, 24 h) so a redelivery never produces a
+//     second reply — even when it lands on a different replica.
+//   - Processing runs on the BullMQ 'whatsapp' queue (survives API restarts);
+//     inline fallback when Redis is unavailable.
+const DEDUPE_TTL_SECONDS = 24 * 60 * 60
+
+async function acceptWebhook(req, res) {
     const sig     = req.headers['x-hub-signature-256']
     const rawBody = req.rawBody
-    if (rawBody && !verifySignature(rawBody, sig)) {
-        logger.warn('[whatsapp] Invalid signature — rejecting')
+    if (!rawBody || !verifySignature(rawBody, sig)) {
+        logger.warn('[whatsapp] Invalid or missing signature — rejecting')
         return res.sendStatus(403)
     }
     res.sendStatus(200)
-    handleInboundAsync(req.body).catch(err =>
-        logger.error({ err }, '[whatsapp] Unhandled async error in handleInboundAsync')
-    )
+
+    try {
+        const msg = req.body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0]
+        if (!msg) return // delivery/read status callbacks — nothing to do
+
+        if (msg.id) {
+            const first = await setIfAbsent(`whatsapp:msg:${msg.id}`, 1, DEDUPE_TTL_SECONDS)
+            if (first === false) {
+                logger.info({ id: msg.id }, '[whatsapp] duplicate delivery ignored')
+                return
+            }
+        }
+
+        const queued = await enqueue(QUEUES.WHATSAPP, JOBS.WHATSAPP_INBOUND, { body: req.body }, {
+            attempts: 1, // never retry: a partial run may already have replied
+            jobId:    msg.id ? `inbound-${String(msg.id).replace(/:/g, '_')}` : undefined,
+        })
+        if (!queued) await handleInboundAsync(req.body)
+    } catch (err) {
+        logger.error({ err }, '[whatsapp] Unhandled async error in acceptWebhook')
+    }
 }
 
 router.post('/', acceptWebhook)
@@ -319,7 +353,7 @@ async function getDealerDispatchRows(userId, ref) {
 }
 
 // ── Async inbound handler ─────────────────────────────────────────────────────
-async function handleInboundAsync(body) {
+export async function handleInboundAsync(body) {
     const entry   = body?.entry?.[0]
     const changes = entry?.changes?.[0]
     if (changes?.field !== 'messages') return

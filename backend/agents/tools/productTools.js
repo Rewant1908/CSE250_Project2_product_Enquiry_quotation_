@@ -140,5 +140,35 @@ export const productTools = [
       )
       return { products: rows, count: rows.length }
     }
+  },
+
+  {
+    name: 'delete_product',
+    description: 'Delete a product from the catalogue by product_id. Use when user says delete product or remove product.',
+    parameters: {
+      type: 'object',
+      properties: {
+        product_id: { type: 'number', description: 'Product ID to delete.' }
+      },
+      required: ['product_id']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const [existing] = await db.query(
+        'SELECT product_id, product_name FROM products WHERE product_id = ? AND organization_id = ?',
+        [args.product_id, orgId]
+      )
+      if (!existing) return { error: `Product #${args.product_id} not found.` }
+      await db.query(
+        'DELETE FROM products WHERE product_id = ? AND organization_id = ?',
+        [args.product_id, orgId]
+      )
+      return {
+        success: true,
+        product_id: args.product_id,
+        product_name: existing.product_name,
+        message: `Product "${existing.product_name}" (ID #${args.product_id}) successfully deleted.`
+      }
+    }
   }
 ]

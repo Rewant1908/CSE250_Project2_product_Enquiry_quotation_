@@ -114,5 +114,32 @@ export const customerTools = [
       ))[0]
       return { customer_name: cust.customer_name, stats }
     }
+  },
+
+  {
+    name: 'create_customer',
+    description: 'Create a new customer profile. Use when user says add customer or create customer.',
+    parameters: {
+      type: 'object',
+      properties: {
+        customer_name: { type: 'string', description: 'Customer or business name.' },
+        contact_phone: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        email:         { anyOf: [{ type: 'string' }, { type: 'null' }] }
+      },
+      required: ['customer_name']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const r = await db.query(
+        'INSERT INTO customers (organization_id, customer_name, contact_phone, email) VALUES (?, ?, ?, ?)',
+        [orgId, args.customer_name.trim(), args.contact_phone?.trim() || null, args.email?.trim() || null]
+      )
+      return {
+        success: true,
+        customer_id: Number(r.insertId),
+        customer_name: args.customer_name.trim(),
+        message: `Customer "${args.customer_name.trim()}" created with ID #${Number(r.insertId)}.`
+      }
+    }
   }
 ]

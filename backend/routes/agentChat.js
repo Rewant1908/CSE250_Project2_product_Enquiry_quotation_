@@ -36,7 +36,7 @@ router.post('/', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
     const fullHistory = Array.isArray(history) && history.length
       ? history
       : (Array.isArray(storedHistory) ? storedHistory : [])
-    const isAdmin = req.user?.role === 'admin'
+    const isAdmin = req.user?.role === 'admin' || req.user?.role === 'owner'
     let finalResponse = ''
 
     if (isAdmin) {

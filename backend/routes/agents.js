@@ -62,7 +62,7 @@ router.post('/chat', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
   const { session: sessionId, agent = 'coordinator', message, query, history = [] } = req.body
   const text = (message || query || '').trim()
   if (!text) return res.status(400).json({ error: 'message is required' })
-  const isAdmin = req.user?.role === 'admin'
+  const isAdmin = req.user?.role === 'admin' || req.user?.role === 'owner'
   const allowedForDealer = new Set(['dealer', 'inventory', 'retailer', 'quotation-summary'])
   const requestedAgent = (!isAdmin && agent === 'coordinator') ? 'dealer' : agent
 

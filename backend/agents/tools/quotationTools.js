@@ -156,5 +156,159 @@ export const quotationTools = [
       )
       return { stats: rows[0] }
     }
+  },
+
+  {
+    name: 'accept_quotation',
+    description: 'Accept an existing quotation by quotation_id. Use when user says accept quote, approve quotation, or mark quotation as accepted.',
+    parameters: {
+      type: 'object',
+      properties: {
+        quotation_id: { type: 'number', description: 'The quotation ID to accept.' },
+        notes: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional approval notes.' }
+      },
+      required: ['quotation_id']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const [existing] = await db.query(
+        'SELECT quotation_id, quotation_number, status, total_amount FROM quotations WHERE quotation_id = ? AND organization_id = ?',
+        [args.quotation_id, orgId]
+      )
+      if (!existing) return { error: `Quotation #${args.quotation_id} not found.` }
+      await db.query(
+        'UPDATE quotations SET status = "accepted", updated_at = NOW() WHERE quotation_id = ? AND organization_id = ?',
+        [args.quotation_id, orgId]
+      )
+      return {
+        success: true,
+        quotation_id: args.quotation_id,
+        quotation_number: existing.quotation_number,
+        old_status: existing.status,
+        new_status: 'accepted',
+        message: `Quotation #${args.quotation_id} (${existing.quotation_number}) accepted successfully.`
+      }
+    }
+  },
+
+  {
+    name: 'decline_quotation',
+    description: 'Decline or reject an existing quotation with an optional reason. Use when user says reject quote or decline quote.',
+    parameters: {
+      type: 'object',
+      properties: {
+        quotation_id: { type: 'number', description: 'The quotation ID to decline.' },
+        reason: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'Reason for declining.' }
+      },
+      required: ['quotation_id']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const [existing] = await db.query(
+        'SELECT quotation_id, quotation_number, status FROM quotations WHERE quotation_id = ? AND organization_id = ?',
+        [args.quotation_id, orgId]
+      )
+      if (!existing) return { error: `Quotation #${args.quotation_id} not found.` }
+      await db.query(
+        'UPDATE quotations SET status = "declined", decline_reason = ?, updated_at = NOW() WHERE quotation_id = ? AND organization_id = ?',
+        [args.reason || null, args.quotation_id, orgId]
+      )
+      return {
+        success: true,
+        quotation_id: args.quotation_id,
+        quotation_number: existing.quotation_number,
+        old_status: existing.status,
+        new_status: 'declined',
+        reason: args.reason || null,
+        message: `Quotation #${args.quotation_id} (${existing.quotation_number}) declined.`
+      }
+    }
+  },
+
+  {
+    name: 'create_quotation',
+    description: 'Create a new quotation for a customer with fabric/than line items.',
+    parameters: {
+      type: 'object',
+      properties: {
+        customer_name: { type: 'string', description: 'Name of the customer.' },
+        contact_phone: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'Phone number.' },
+        items: {
+          type: 'array',
+          description: 'Line items in quotation',
+          items: {
+            type: 'object',
+            properties: {
+              product_id: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+              than_id:    { anyOf: [{ type: 'number' }, { type: 'null' }] },
+              quantity:   { type: 'number', description: 'Meters or rolls quantity.' },
+              unit_price: { type: 'number', description: 'Price per meter/unit.' }
+            },
+            required: ['quantity', 'unit_price']
+          }
+        }
+      },
+      required: ['customer_name', 'items']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      let [customer] = await db.query(
+        'SELECT customer_id FROM customers WHERE customer_name = ? AND organization_id = ?',
+        [args.customer_name.trim(), orgId]
+      )
+      let customerId
+      if (customer) {
+        customerId = customer.customer_id
+      } else {
+        const r = await db.query(
+          'INSERT INTO customers (organization_id, customer_name, contact_phone) VALUES (?, ?, ?)',
+          [orgId, args.customer_name.trim(), args.contact_phone?.trim() || null]
+        )
+        customerId = Number(r.insertId)
+      }
+
+      const totalAmount = (args.items || []).reduce(
+        (sum, i) => sum + (Number(i.quantity) * Number(i.unit_price || 0)), 0
+      )
+
+      const result = await db.query(
+        `INSERT INTO quotations (organization_id, customer_id, user_id, status, total_amount)
+         VALUES (?, ?, 1, 'draft', ?)`,
+        [orgId, customerId, totalAmount]
+      )
+      const quotationId = Number(result.insertId)
+      const year = new Date().getFullYear()
+      const quotationNumber = `KTQ-${year}-${String(quotationId).padStart(6, '0')}`
+      await db.query(
+        'UPDATE quotations SET quotation_number = ? WHERE quotation_id = ? AND organization_id = ?',
+        [quotationNumber, quotationId, orgId]
+      )
+
+      for (const item of (args.items || [])) {
+        await db.query(
+          `INSERT INTO quotation_items
+             (organization_id, quotation_id, product_id, than_id, quantity, unit_price_at_time)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            orgId,
+            quotationId,
+            item.product_id || null,
+            item.than_id || null,
+            Number(item.quantity),
+            Number(item.unit_price)
+          ]
+        )
+      }
+
+      return {
+        success: true,
+        quotation_id: quotationId,
+        quotation_number: quotationNumber,
+        customer_name: args.customer_name,
+        total_amount: totalAmount,
+        status: 'draft',
+        message: `Quotation ${quotationNumber} (ID #${quotationId}) created for ${args.customer_name} totaling ₹${totalAmount}.`
+      }
+    }
   }
 ]

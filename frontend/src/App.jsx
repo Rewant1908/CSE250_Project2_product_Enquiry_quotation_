@@ -101,7 +101,7 @@ function App() {
 
     if (!user) return <LoginPage onLogin={handleLogin} />
 
-    const isAdmin = user.role === 'admin'
+    const isAdmin = user.role === 'admin' || user.role === 'owner'
 
     const sessionBanner = sessionExpired && (
         <div style={{

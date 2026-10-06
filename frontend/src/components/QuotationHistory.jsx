@@ -66,7 +66,7 @@ export default function QuotationHistory({ user }) {
     const [toast, setToast]           = useState(null)
     const [dlLoading, setDlLoading]   = useState(null)  // quotation_id being downloaded
 
-    const isAdmin = user?.role === 'admin'
+    const isAdmin = user?.role === 'admin' || user?.role === 'owner'
 
     const showToast = (msg, type) => {
         setToast({ msg, type })

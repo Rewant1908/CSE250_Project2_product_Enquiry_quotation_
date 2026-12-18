@@ -51,15 +51,15 @@ function normaliseStatus(s) {
  * fire-and-forget inline send when Redis is unavailable.
  * Non-blocking — errors are logged but never bubble up to the HTTP response.
  */
-function dispatchNotification(to, template, logLabel) {
-    enqueue(QUEUES.WHATSAPP, JOBS.NOTIFY_QUOTATION, { to, template, logLabel })
+function dispatchNotification(to, template, logLabel, orgId = getOrgId(1)) {
+    enqueue(QUEUES.WHATSAPP, JOBS.NOTIFY_QUOTATION, { to, template, logLabel, orgId })
         .then((queued) => {
             if (queued) {
-                logger.info({ to }, `[quotations] WhatsApp notification queued (${logLabel})`);
+                logger.info({ to, orgId }, `[quotations] WhatsApp notification queued (${logLabel})`);
                 return;
             }
-            return sendQuotationNotification(to, template)
-                .then(() => logger.info({ to }, `[quotations] WhatsApp notification sent (${logLabel})`));
+            return sendQuotationNotification(to, template, orgId)
+                .then(() => logger.info({ to, orgId }, `[quotations] WhatsApp notification sent (${logLabel})`));
         })
         .catch(err => logger.warn({ err, to }, `[quotations] WhatsApp notification failed (${logLabel}) — non-critical`));
 }
@@ -68,19 +68,19 @@ function dispatchNotification(to, template, logLabel) {
  * notifyCustomer(phone, logLabel, templateData)
  * Sends a quotation notification for a phone number (strips leading + if present).
  */
-async function notifyCustomer(phone, logLabel, templateData = null) {
+async function notifyCustomer(phone, logLabel, templateData = null, orgId = getOrgId(1)) {
     if (!phone) return;
     // Normalise: remove +, spaces, dashes
     const to = String(phone).replace(/[\s\-+]/g, '');
     const template = templateData ? buildQuotationTemplatePayload(templateData) : {}
-    dispatchNotification(to, template, logLabel);
+    dispatchNotification(to, template, logLabel, orgId);
 }
 
-async function notifyDealer(phone, logLabel, templateName, templateData) {
+async function notifyDealer(phone, logLabel, templateName, templateData, orgId = getOrgId(1)) {
     if (!phone) return;
     const to = String(phone).replace(/[\s\-+]/g, '');
     const template = buildDealerQuoteTemplatePayload(templateName, templateData);
-    dispatchNotification(to, template, `dealer ${logLabel}`);
+    dispatchNotification(to, template, `dealer ${logLabel}`, orgId);
 }
 
 function buildQuotationTemplateData({ customer_name, quotation_number, total_amount }) {
@@ -392,7 +392,7 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
 
             // ── WhatsApp: notify customer when salesperson marks quotation as 'sent' ──
             if (status === 'sent') {
-                notifyCustomer(row?.contact_phone, `PATCH status=sent quotation_id=${req.params.id}`, templateData);
+                notifyCustomer(row?.contact_phone, `PATCH status=sent quotation_id=${req.params.id}`, templateData, orgId);
             }
 
             // ── WhatsApp: notify dealer when admin accepts/approves quotation ──
@@ -406,7 +406,8 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
                         dealer_name: dealer?.dealer_name || templateData.customer_name,
                         quotation_number: templateData.quotation_number,
                         total_amount: templateData.total_amount,
-                    }
+                    },
+                    orgId
                 );
             }
         }

@@ -10,10 +10,10 @@ import { QUEUES, JOBS, createConnection, scheduleRecurring } from './index.js'
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
 export const handlers = {
-    async [JOBS.NOTIFY_QUOTATION]({ to, template, logLabel }) {
+    async [JOBS.NOTIFY_QUOTATION]({ to, template, logLabel, orgId }) {
         const { sendQuotationNotification } = await import('../services/whatsappService.js')
-        await sendQuotationNotification(to, template || {})
-        logger.info({ to }, `[worker] WhatsApp notification sent (${logLabel || 'quotation'})`)
+        await sendQuotationNotification(to, template || {}, orgId || null)
+        logger.info({ to, orgId: orgId || 1 }, `[worker] WhatsApp notification sent (${logLabel || 'quotation'})`)
     },
 
     async [JOBS.WHATSAPP_INBOUND]({ body }) {
@@ -24,11 +24,29 @@ export const handlers = {
     async [JOBS.RECALCULATE_SPEEDS]() {
         const { recalculateSpeeds } = await import('../routes/operations.js')
         const { flush }             = await import('../cache.js')
-        const n = await recalculateSpeeds()
-        await flush('thans:*')
-        await flush('dashboard')
-        logger.info({ updated: n }, '[worker] movement speeds recalculated')
-        return { updated: n }
+        const { default: pool }     = await import('../db.js')
+
+        const orgs = await pool.query(`SELECT organization_id FROM organizations WHERE is_active = 1`)
+        let totalUpdated = 0
+        for (const org of orgs) {
+            const oid = Number(org.organization_id)
+            totalUpdated += Number(await recalculateSpeeds(oid) || 0)
+            await flush(`t:${oid}:thans:*`).catch(() => {})
+            await flush(`t:${oid}:dashboard`).catch(() => {})
+        }
+
+        // Sweep overdue invoices across active organizations
+        const overdueRes = await pool.query(
+            `UPDATE invoices SET status = 'overdue', updated_at = NOW()
+             WHERE status IN ('unpaid', 'partial') AND due_date < CURDATE()`
+        )
+        await flush('thans:*').catch(() => {})
+        await flush('dashboard').catch(() => {})
+        logger.info(
+            { orgs: orgs.length, updated: totalUpdated, markedOverdue: Number(overdueRes?.affectedRows || 0) },
+            '[worker] movement speeds recalculated & overdue invoices swept'
+        )
+        return { orgs: orgs.length, updated: totalUpdated, markedOverdue: Number(overdueRes?.affectedRows || 0) }
     },
 }
 

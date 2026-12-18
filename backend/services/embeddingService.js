@@ -9,12 +9,13 @@
 import pool    from '../db.js'
 import * as cache from '../cache.js'
 import logger  from '../logger.js'
+import { getOrgId } from '../tenantContext.js'
 
 const EMBEDDING_MODEL = 'gemini-embedding-001'
 const EMBED_API       = 'v1beta'
 const EMBED_TTL       = 60 * 60
-const INDEX_KEY       = 'embed:retailer:index'
-const EMBED_KEY       = (id) => `embed:retailer:${id}`
+const INDEX_KEY       = (orgId) => `t:${orgId}:embed:retailer:index`
+const EMBED_KEY       = (orgId, id) => `t:${orgId}:embed:retailer:${id}`
 
 let _rebuildLock = false
 
@@ -73,8 +74,10 @@ function cosineSimilarity(a, b) {
 
 // ── Index management ─────────────────────────────────────────────────────────
 
-async function getOrBuildIndex(db) {
-    const cached = await cache.get(INDEX_KEY)
+async function getOrBuildIndex(db, explicitOrgId = null) {
+    const orgId = Number(explicitOrgId || getOrgId(1))
+    const idxKey = INDEX_KEY(orgId)
+    const cached = await cache.get(idxKey)
     if (cached) return cached
 
     let conn
@@ -86,17 +89,18 @@ async function getOrBuildIndex(db) {
                     contact_person, preferred_categories,
                     preferred_price_segment, notes
              FROM retailers
-             WHERE (is_deleted = 0 OR is_deleted IS NULL)`
+             WHERE organization_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`,
+            [orgId]
         )
     } finally { if (conn) conn.release() }
 
     const index = []
     for (const row of rows) {
-        let vec = await cache.get(EMBED_KEY(row.retailer_id))
+        let vec = await cache.get(EMBED_KEY(orgId, row.retailer_id))
         if (!vec) {
             const doc = retailerToDoc(row)
             vec = await embed(doc)
-            await cache.set(EMBED_KEY(row.retailer_id), vec, EMBED_TTL)
+            await cache.set(EMBED_KEY(orgId, row.retailer_id), vec, EMBED_TTL)
         }
         index.push({
             retailer_id:     row.retailer_id,
@@ -106,40 +110,43 @@ async function getOrBuildIndex(db) {
         })
     }
 
-    await cache.set(INDEX_KEY, index, EMBED_TTL)
-    logger.info({ count: index.length }, '[embeddingService] retailer index built')
+    await cache.set(idxKey, index, EMBED_TTL)
+    logger.info({ orgId, count: index.length }, '[embeddingService] retailer index built')
     return index
 }
 
-export async function rebuildRetailerIndex(db) {
+export async function rebuildRetailerIndex(db, explicitOrgId = null) {
+    const orgId = Number(explicitOrgId || getOrgId(1))
     if (_rebuildLock) {
         logger.warn('[embeddingService] rebuildRetailerIndex already in progress — skipping')
         return { skipped: true }
     }
     _rebuildLock = true
     try {
-        await cache.del(INDEX_KEY)
+        await cache.del(INDEX_KEY(orgId))
         const dbPool = db || pool
-        const index  = await getOrBuildIndex(dbPool)
-        return { rebuilt: true, count: index.length }
+        const index  = await getOrBuildIndex(dbPool, orgId)
+        return { rebuilt: true, count: index.length, orgId }
     } finally {
         _rebuildLock = false
     }
 }
 
-export async function invalidateRetailer(retailer_id) {
-    await cache.del(EMBED_KEY(retailer_id), INDEX_KEY)
-    logger.debug({ retailer_id }, '[embeddingService] retailer embedding invalidated')
+export async function invalidateRetailer(retailer_id, explicitOrgId = null) {
+    const orgId = Number(explicitOrgId || getOrgId(1))
+    await cache.del(EMBED_KEY(orgId, retailer_id), INDEX_KEY(orgId))
+    logger.debug({ orgId, retailer_id }, '[embeddingService] retailer embedding invalidated')
 }
 
 // ── Public search API ─────────────────────────────────────────────────────────
 
-export async function searchRetailers(queryText, topK = 5) {
+export async function searchRetailers(queryText, topK = 5, explicitOrgId = null) {
     if (!queryText?.trim()) throw new Error('queryText is required')
+    const orgId = Number(explicitOrgId || getOrgId(1))
 
     const start    = Date.now()
     const queryVec = await embed(queryText)
-    const index    = await getOrBuildIndex(pool)
+    const index    = await getOrBuildIndex(pool, orgId)
 
     const ranked = index
         .map(entry => ({

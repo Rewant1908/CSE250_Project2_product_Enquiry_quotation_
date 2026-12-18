@@ -10,6 +10,8 @@ import pool from '../db.js'
 import config from '../config.js'
 import { createTenantRateLimiter } from '../middleware/tenantRateLimiter.js'
 import { recordAudit } from '../services/auditService.js'
+import { handlers } from '../queue/workers.js'
+import { JOBS } from '../queue/index.js'
 
 describe('Milestone 4 (Audit Trail, Data Export, Tenant Rate Limit & WhatsApp Routing)', () => {
     let server
@@ -174,5 +176,43 @@ describe('Milestone 4 (Audit Trail, Data Export, Tenant Rate Limit & WhatsApp Ro
             `${baseUrl}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=WRONG_TOKEN&hub.challenge=NO`
         )
         assert.equal(badRes.status, 403)
+    })
+
+    it('runs background RECALCULATE_SPEEDS worker across all active orgs and sweeps overdue invoices', async () => {
+        // Seed a past-due unpaid invoice in Org 2 + a than in Org 2
+        const bRes = await pool.query(
+            `INSERT INTO bales (organization_id, bale_code, arrival_date, purchase_cost, total_rolls, fabric_category)
+             VALUES (?, ?, CURDATE(), 5000, 1, 'Cotton')`,
+            [org2Id, `M4_B_${nonce}`]
+        )
+        const bId = Number(bRes.insertId)
+        const tRes = await pool.query(
+            `INSERT INTO thans (organization_id, than_code, bale_id, product_id, fabric_type, color, remaining_stock, cost_per_meter, selling_price, movement_speed, status)
+             VALUES (?, ?, ?, ?, 'Cotton', 'Blue', 50, 150, 310, 'fast', 'available')`,
+            [org2Id, `M4_T_${nonce}`, bId, org2ProdId]
+        )
+        const tId = Number(tRes.insertId)
+        const invRes = await pool.query(
+            `INSERT INTO invoices (organization_id, invoice_number, invoice_date, due_date, subtotal_amount, tax_rate, tax_amount, total_amount, amount_paid, status)
+             VALUES (?, ?, DATE_SUB(CURDATE(), INTERVAL 40 DAY), DATE_SUB(CURDATE(), INTERVAL 10 DAY), 1000, 13, 130, 1130, 0, 'unpaid')`,
+            [org2Id, `M4-INV-${nonce}`]
+        )
+        const invId = Number(invRes.insertId)
+
+        try {
+            const summary = await handlers[JOBS.RECALCULATE_SPEEDS]()
+            assert.ok(summary.orgs >= 2, 'Worker should scan all active organizations')
+            assert.ok(summary.markedOverdue >= 1, 'Worker should sweep past-due invoices')
+
+            const [tRow] = await pool.query(`SELECT movement_speed FROM thans WHERE than_id = ?`, [tId])
+            assert.equal(tRow.movement_speed, 'new') // 0 stock_out movements -> recalculated across org2Id
+
+            const [invRow] = await pool.query(`SELECT status FROM invoices WHERE invoice_id = ?`, [invId])
+            assert.equal(invRow.status, 'overdue')
+        } finally {
+            await pool.query(`DELETE FROM invoices WHERE invoice_id = ?`, [invId])
+            await pool.query(`DELETE FROM thans WHERE than_id = ?`, [tId])
+            await pool.query(`DELETE FROM bales WHERE bale_id = ?`, [bId])
+        }
     })
 })

@@ -97,16 +97,17 @@ router.post('/chat', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
       })
     } else {
       const tools = requestedAgent === 'dealer'
-        ? buildDealerTools(req.user.user_id, req.user.organization_id)
+        ? buildDealerTools(req.user.user_id, req.orgId || req.user.organization_id)
         : AGENT_TOOL_REGISTRY[requestedAgent]
       if (!tools) { emit('error', { message: `Unknown agent: ${requestedAgent}` }); return res.end() }
 
       let systemPrompt = ''
       if (requestedAgent === 'dealer') {
         systemPrompt = [
-          'You are the KT Impex dealer assistant.',
-          'Only use tools provided to answer this dealer user.',
-          'Never return another dealer\'s data.',
+          'You are the Textile ERP Dealer Assistant.',
+          'You can look up stock rolls (with shade lots, widths, bale/cut-piece pricing, and clearance offers),',
+          'check KPIs & credit exposure, inspect tax invoices, receivables & Bilty/LR dispatches, and create draft quotations.',
+          'Only use tools provided to answer this dealer user. Never return another dealer\'s data or supplier cost margins.',
           'Keep replies concise, plain text, and action-oriented.',
         ].join(' ')
       } else {

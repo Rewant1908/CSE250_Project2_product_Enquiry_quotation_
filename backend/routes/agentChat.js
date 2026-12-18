@@ -49,8 +49,13 @@ router.post('/', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
       })
     } else {
       finalResponse = await runWithTools({
-        systemPrompt: 'You are KT Impex dealer assistant. Use only tools. Never reveal another dealer\'s data. Keep answers concise.',
-        tools: buildDealerTools(req.user.user_id, req.user.organization_id),
+        systemPrompt: [
+          'You are the Textile ERP Dealer Assistant.',
+          'You can look up stock rolls (with shade lots, widths, bale/cut-piece pricing, and clearance offers),',
+          'check KPIs & credit exposure, check receivables/invoices & Bilty/LR dispatches, and create draft quotations.',
+          'Use only your tools. Never reveal another dealer\'s data or supplier/cost margins. Keep answers concise.',
+        ].join(' '),
+        tools: buildDealerTools(req.user.user_id, req.orgId || req.user.organization_id),
         userMessage: text,
         history: fullHistory,
         db,

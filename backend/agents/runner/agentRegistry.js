@@ -14,12 +14,14 @@ import { userTools        } from '../tools/userTools.js'
 // Per-domain registry (for agent-scoped tool lookup)
 export const AGENT_TOOL_REGISTRY = {
   inventory:   inventoryTools,
-  sales:       salesTools,
+  sales:       [...salesTools, ...transactionTools],
   quotation:   quotationTools,
   product:     productTools,
   retailer:    retailerTools,
   warehouse:   warehouseTools,
   supplier:    supplierTools,
+  procurement: [...supplierTools, ...warehouseTools],
+  pricing:     [...productTools, ...inventoryTools],
   transaction: transactionTools,
   customer:    customerTools,
   user:        userTools,

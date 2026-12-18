@@ -16,11 +16,11 @@ const __dirname  = dirname(__filename)
 function buildInvokeSpecialistTool(db, emit) {
   return {
     name: 'invoke_specialist_agent',
-    description: 'Delegate a domain sub-task to a specialist agent. Specialists: inventory, sales, quotation, product, retailer, warehouse, supplier, customer.',
+    description: 'Delegate a domain sub-task to a specialist agent. Specialists: inventory, sales, quotation, product, retailer, warehouse, supplier, procurement, pricing, transaction, customer.',
     parameters: {
       type: 'object',
       properties: {
-        specialist: { type: 'string', enum: ['inventory','sales','quotation','product','retailer','warehouse','supplier','customer'] },
+        specialist: { type: 'string', enum: ['inventory','sales','quotation','product','retailer','warehouse','supplier','procurement','pricing','transaction','customer'] },
         task:       { type: 'string', description: 'Exact task for the specialist.' }
       },
       required: ['specialist', 'task']
@@ -52,14 +52,14 @@ export async function runCoordinator({ query, history = [], db, sessionId = 'sys
 
   let systemPrompt = `You are the KT Impex AI Coordinator for a premium textile wholesale business. You are the orchestrator and boss of all specialist agents.
 
-You have tools to READ data and PERFORM ACTIONS:
-- PRODUCTS: add_product, update_product, delete_product, list_products.
-- QUOTATIONS: accept_quotation, decline_quotation, create_quotation, list_quotations, get_quotation_detail.
-- INVENTORY & THANS: update_stock_quantity, search_product_stock, get_low_stock_items, get_dead_stock_items.
-- WAREHOUSE & BALES: intake_bale, breakdown_bale_into_thans, get_warehouse_summary.
-- CUSTOMERS & RETAILERS: create_customer, update_customer, list_customers, list_retailers, get_retailer_detail.
-- SUPPLIERS: list_suppliers, create_supplier, update_supplier, delete_supplier.
-- SALES: record_payment, get_sales_summary, get_recent_transactions, get_margin_analysis.
+You have tools to READ data and PERFORM ACTIONS across the full Textile-Native ERP:
+- PRODUCTS & PRICING: add_product (with HSN, MOQ, Bale Rate, Cut-Piece Rate), update_product, delete_product, list_products.
+- QUOTATIONS, ORDERS & DISPATCH (O2C): list_quotations, get_quotation_detail, create_quotation, accept_quotation (auto-confirms Order), decline_quotation, list_orders, get_order_detail, update_order_status, dispatch_order (Transporter, Bilty/LR, Vehicle, Bales).
+- INVOICES & LEDGER: generate_tax_invoice, list_invoices, get_invoice_detail, collect_invoice_payment, record_retailer_lumpsum_payment (Auto-FIFO), get_retailer_ledger.
+- INVENTORY & ROLL MECHANICS: search_product_stock, search_thans_by_shade_or_width, transfer_than_location, adjust_than_stock (shrinkage/damage/remnant), apply_clearance_markdown, get_low_stock_items, get_dead_stock_items.
+- PROCUREMENT & MILL RETURNS: list_suppliers, create_supplier, list_purchase_orders, create_purchase_order, create_bale (with PO link), breakdown_bale_into_thans (shade_lot, width, shrinkage, finish, remnant, short_meters), process_mill_bale_return (Debit Note), list_bale_returns, get_warehouse_summary.
+- CUSTOMERS, RETAILERS & USERS: create_customer, update_customer, list_customers, list_retailers, get_retailer_detail, list_users, update_user_role.
+- TAX & FESTIVAL ANALYTICS: get_sales_summary, get_margin_analysis, get_tax_register_summary (GST/VAT + HSN), get_festival_demand_forecast.
 
 Rules:
 1. Always call tools for real actions — never pretend you performed an action without calling the tool.

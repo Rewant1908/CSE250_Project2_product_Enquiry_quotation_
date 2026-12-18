@@ -276,5 +276,135 @@ export const inventoryTools = [
       }
       return { success: true, updated, discount_pct: args.discount_pct }
     }
+  },
+
+  {
+    name: 'search_thans_by_shade_or_width',
+    description: 'Search fabric rolls (thans) by shade_lot, width_inches, finish_type, warehouse_location, remnant status, clearance status, fabric_type, or color.',
+    parameters: {
+      type: 'object',
+      properties: {
+        shade_lot:          { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        width_inches:       { anyOf: [{ type: 'number' }, { type: 'null' }] },
+        finish_type:        { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        warehouse_location: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        fabric_type:        { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        color:              { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        is_remnant:         { anyOf: [{ type: 'boolean' }, { type: 'null' }] },
+        is_clearance:       { anyOf: [{ type: 'boolean' }, { type: 'null' }] },
+        limit:              { anyOf: [{ type: 'number' }, { type: 'null' }] }
+      },
+      required: []
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const clauses = ['t.organization_id = ?', 't.remaining_stock > 0']
+      const params = [orgId]
+      if (args.shade_lot)          { clauses.push('t.shade_lot LIKE ?');          params.push(`%${args.shade_lot.trim()}%`) }
+      if (args.width_inches != null) { clauses.push('t.width_inches = ?');        params.push(Number(args.width_inches)) }
+      if (args.finish_type)        { clauses.push('t.finish_type LIKE ?');        params.push(`%${args.finish_type.trim()}%`) }
+      if (args.warehouse_location) { clauses.push('t.warehouse_location LIKE ?'); params.push(`%${args.warehouse_location.trim()}%`) }
+      if (args.fabric_type)        { clauses.push('t.fabric_type LIKE ?');        params.push(`%${args.fabric_type.trim()}%`) }
+      if (args.color)              { clauses.push('t.color LIKE ?');              params.push(`%${args.color.trim()}%`) }
+      if (args.is_remnant === true)  clauses.push('t.is_remnant = 1')
+      if (args.is_clearance === true) clauses.push('t.is_clearance = 1')
+      const limit = Math.max(1, Math.min(50, Number(args.limit ?? 25)))
+      params.push(limit)
+      const rows = await db.query(
+        `SELECT t.than_id, t.than_code, p.product_name, p.category, t.fabric_type, t.color, t.design,
+                t.shade_lot, t.width_inches, t.gsm, t.shrinkage_pct, t.finish_type,
+                t.remaining_stock, t.selling_price, t.original_selling_price,
+                t.is_remnant, t.is_clearance, t.warehouse_location, t.movement_speed
+         FROM thans t
+         LEFT JOIN products p ON p.product_id = t.product_id AND p.organization_id = t.organization_id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY t.remaining_stock DESC
+         LIMIT ?`,
+        params
+      )
+      return { thans: rows, count: rows.length }
+    }
+  },
+
+  {
+    name: 'adjust_than_stock',
+    description: 'Adjust a roll (than) stock for shrinkage, damage, audit, or cut-piece remnant flagging, and record an inventory_movements log.',
+    parameters: {
+      type: 'object',
+      properties: {
+        than_id:         { type: 'number', description: 'Than ID to adjust.' },
+        adjustment_type: { anyOf: [{ type: 'string', enum: ['adjustment', 'damage', 'return'] }, { type: 'null' }] },
+        deduct_meters:   { anyOf: [{ type: 'number' }, { type: 'null' }], description: 'Meters to deduct (e.g. shrinkage/damage loss).' },
+        new_stock:       { anyOf: [{ type: 'number' }, { type: 'null' }], description: 'Exact stock after audit (if deduct_meters not used).' },
+        mark_remnant:    { anyOf: [{ type: 'boolean' }, { type: 'null' }] },
+        notes:           { anyOf: [{ type: 'string' }, { type: 'null' }] }
+      },
+      required: ['than_id']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const validTypes = ['adjustment', 'damage', 'return']
+      const dbMoveType = validTypes.includes(args.adjustment_type) ? args.adjustment_type : 'adjustment'
+      const conn = await db.getConnection()
+      try {
+        await conn.beginTransaction()
+        const [than] = await conn.query(
+          `SELECT than_id, than_code, remaining_stock, warehouse_location, status, is_remnant
+           FROM thans WHERE than_id = ? AND organization_id = ? FOR UPDATE`,
+          [args.than_id, orgId]
+        )
+        if (!than) { await conn.rollback(); return { error: `Than #${args.than_id} not found` } }
+
+        const oldStock = Number(than.remaining_stock)
+        let targetStock = oldStock
+        if (args.deduct_meters != null) {
+          targetStock = Math.max(0, Math.round((oldStock - Number(args.deduct_meters)) * 100) / 100)
+        } else if (args.new_stock != null) {
+          targetStock = Math.max(0, Math.round(Number(args.new_stock) * 100) / 100)
+        }
+        const delta = Math.round((targetStock - oldStock) * 100) / 100
+        const nextRemnant = args.mark_remnant !== undefined && args.mark_remnant !== null
+          ? (args.mark_remnant ? 1 : 0)
+          : (targetStock > 0 && targetStock < 3 ? 1 : than.is_remnant)
+
+        let nextStatus = than.status
+        if (targetStock <= 0) nextStatus = dbMoveType === 'damage' ? 'damaged' : 'sold_out'
+        else if (than.status === 'sold_out' || than.status === 'damaged') nextStatus = 'available'
+
+        await conn.query(
+          `UPDATE thans SET remaining_stock = ?, status = ?, is_remnant = ?, updated_at = NOW()
+           WHERE than_id = ? AND organization_id = ?`,
+          [targetStock, nextStatus, nextRemnant, args.than_id, orgId]
+        )
+
+        const loggedQty = Math.abs(delta) > 0 ? Math.abs(delta) : 0.01
+        const signPrefix = delta > 0 ? `+${delta}m` : (delta < 0 ? `${delta}m` : '0m')
+        await conn.query(
+          `INSERT INTO inventory_movements
+              (organization_id, than_id, movement_type, quantity, from_location, to_location,
+               reference_type, reference_id, notes, movement_date)
+           VALUES (?, ?, ?, ?, ?, NULL, 'stock_adjustment', ?, ?, current_timestamp())`,
+          [
+            orgId, args.than_id, dbMoveType, loggedQty, than.warehouse_location || null, args.than_id,
+            `${dbMoveType} (${signPrefix}, old=${oldStock}m -> new=${targetStock}m)${args.notes?.trim() ? ': ' + args.notes.trim() : ''}`
+          ]
+        )
+        await conn.commit()
+        return {
+          success: true,
+          than_id: args.than_id,
+          than_code: than.than_code,
+          old_stock: oldStock,
+          new_stock: targetStock,
+          status: nextStatus,
+          is_remnant: Boolean(nextRemnant),
+        }
+      } catch (err) {
+        await conn.rollback()
+        return { error: err.message }
+      } finally {
+        conn.release()
+      }
+    }
   }
 ]

@@ -2,7 +2,11 @@
 // NULL SAFETY: All optional params use anyOf:[type, null].
 
 import { getOrgId } from '../../tenantContext.js'
-import { ensureOrderForQuotation } from '../../services/orderToCashService.js'
+import {
+  ensureOrderForQuotation,
+  createInvoiceForSource,
+  findRetailerForCustomer,
+} from '../../services/orderToCashService.js'
 
 export const quotationTools = [
   {
@@ -85,10 +89,11 @@ export const quotationTools = [
       )
       if (!q) return { error: `Quotation #${args.quotation_id} not found.` }
       const items = await db.query(
-        `SELECT qi.*, t.fabric_type, t.color, t.design, p.product_name
+        `SELECT qi.*, t.than_code, t.fabric_type, t.color, t.design,
+                t.shade_lot, t.width_inches, COALESCE(p.product_name, t.fabric_type, 'Item') AS product_name
          FROM quotation_items qi
-         JOIN thans t ON t.than_id = qi.than_id
-         JOIN products p ON p.product_id = t.product_id
+         LEFT JOIN thans t ON t.than_id = qi.than_id AND t.organization_id = qi.organization_id
+         LEFT JOIN products p ON p.product_id = COALESCE(qi.product_id, t.product_id) AND p.organization_id = qi.organization_id
          WHERE qi.quotation_id = ? AND qi.organization_id = ?`,
         [args.quotation_id, orgId]
       )
@@ -365,6 +370,268 @@ export const quotationTools = [
             [orgId]
           )
       return { orders: rows, count: rows.length }
+    }
+  },
+
+  {
+    name: 'get_order_detail',
+    description: 'Get full order details including items (than/shade/width), Bilty/LR dispatches, and linked tax invoice.',
+    parameters: {
+      type: 'object',
+      properties: {
+        order_id: { type: 'number', description: 'The order_id to inspect.' }
+      },
+      required: ['order_id']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const [order] = await db.query(
+        `SELECT o.*, q.quotation_number, q.total_amount AS quotation_amount,
+                COALESCE(c.customer_name, r.shop_name) AS customer_name,
+                COALESCE(c.contact_phone, r.phone)     AS contact_phone,
+                r.shop_name, r.market_location, r.gst_vat_number
+         FROM orders o
+         LEFT JOIN quotations q ON q.quotation_id = o.quotation_id AND q.organization_id = o.organization_id
+         LEFT JOIN customers c  ON c.customer_id  = o.customer_id  AND c.organization_id = o.organization_id
+         LEFT JOIN retailers r  ON r.retailer_id  = o.retailer_id  AND r.organization_id = o.organization_id
+         WHERE o.order_id = ? AND o.organization_id = ?`,
+        [args.order_id, orgId]
+      )
+      if (!order) return { error: `Order #${args.order_id} not found.` }
+
+      const items = order.quotation_id
+        ? await db.query(
+            `SELECT qi.item_id, qi.product_id, qi.than_id,
+                    COALESCE(p.product_name, t.fabric_type, 'Item') AS product_name,
+                    t.than_code, t.color, t.shade_lot, t.width_inches, t.warehouse_location,
+                    qi.quantity, qi.unit_price_at_time
+             FROM quotation_items qi
+             LEFT JOIN products p ON p.product_id = qi.product_id AND p.organization_id = qi.organization_id
+             LEFT JOIN thans    t ON t.than_id    = qi.than_id    AND t.organization_id = qi.organization_id
+             WHERE qi.quotation_id = ? AND qi.organization_id = ?`,
+            [order.quotation_id, orgId]
+          )
+        : []
+
+      const dispatches = await db.query(
+        `SELECT * FROM dispatches WHERE order_id = ? AND organization_id = ? ORDER BY dispatch_id DESC`,
+        [order.order_id, orgId]
+      )
+      const [invoice] = await db.query(
+        `SELECT invoice_id, invoice_number, status, total_amount, amount_paid, due_date
+         FROM invoices WHERE order_id = ? AND organization_id = ? LIMIT 1`,
+        [order.order_id, orgId]
+      )
+      return { order, items, dispatch: dispatches[0] || null, invoice: invoice || null }
+    }
+  },
+
+  {
+    name: 'update_order_status',
+    description: 'Update order fulfillment stage: confirmed, processing, packed, dispatched, delivered, or cancelled.',
+    parameters: {
+      type: 'object',
+      properties: {
+        order_id: { type: 'number', description: 'Order ID.' },
+        status:   { type: 'string', enum: ['confirmed', 'processing', 'packed', 'dispatched', 'delivered', 'cancelled'] },
+        notes:    { anyOf: [{ type: 'string' }, { type: 'null' }] }
+      },
+      required: ['order_id', 'status']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const [existing] = await db.query(
+        `SELECT order_id, order_number, status FROM orders WHERE order_id = ? AND organization_id = ?`,
+        [args.order_id, orgId]
+      )
+      if (!existing) return { error: `Order #${args.order_id} not found.` }
+      await db.query(
+        `UPDATE orders SET status = ?, notes = COALESCE(?, notes), updated_at = NOW()
+         WHERE order_id = ? AND organization_id = ?`,
+        [args.status, args.notes || null, args.order_id, orgId]
+      )
+      return {
+        success: true,
+        order_id: args.order_id,
+        order_number: existing.order_number,
+        old_status: existing.status,
+        new_status: args.status,
+      }
+    }
+  },
+
+  {
+    name: 'dispatch_order',
+    description: 'Dispatch an order with Transporter, Bilty / LR Number, Vehicle Number, and Bale Count.',
+    parameters: {
+      type: 'object',
+      properties: {
+        order_id:          { type: 'number', description: 'Order ID to dispatch.' },
+        transporter_name:  { type: 'string', description: 'Transport company / carrier name.' },
+        lr_number:         { type: 'string', description: 'Lorry Receipt / Bilty number.' },
+        vehicle_number:    { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        driver_name:       { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        bale_count:        { anyOf: [{ type: 'number' }, { type: 'null' }] },
+        freight_charges:   { anyOf: [{ type: 'number' }, { type: 'null' }] },
+        delivery_status:   { anyOf: [{ type: 'string', enum: ['preparing', 'in_transit', 'out_for_delivery', 'delivered', 'returned'] }, { type: 'null' }] },
+        expected_delivery: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'YYYY-MM-DD' },
+        notes:             { anyOf: [{ type: 'string' }, { type: 'null' }] }
+      },
+      required: ['order_id', 'transporter_name', 'lr_number']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const conn = await db.getConnection()
+      try {
+        await conn.beginTransaction()
+        const [order] = await conn.query(
+          `SELECT order_id, order_number, status FROM orders WHERE order_id = ? AND organization_id = ? FOR UPDATE`,
+          [args.order_id, orgId]
+        )
+        if (!order) { await conn.rollback(); return { error: `Order #${args.order_id} not found.` } }
+
+        const dDate = new Date().toISOString().slice(0, 10)
+        const deliveryStatus = args.delivery_status || 'in_transit'
+        const [existing] = await conn.query(
+          `SELECT dispatch_id FROM dispatches WHERE order_id = ? AND organization_id = ? LIMIT 1`,
+          [args.order_id, orgId]
+        )
+
+        let dispatchId
+        if (existing) {
+          dispatchId = existing.dispatch_id
+          await conn.query(
+            `UPDATE dispatches
+             SET transporter_name = ?, lr_number = ?, vehicle_number = COALESCE(?, vehicle_number),
+                 driver_name = COALESCE(?, driver_name), tracking_number = COALESCE(?, tracking_number),
+                 bale_count = COALESCE(?, bale_count), freight_charges = COALESCE(?, freight_charges),
+                 dispatch_date = ?, expected_delivery = COALESCE(?, expected_delivery),
+                 delivery_status = ?, notes = COALESCE(?, notes), updated_at = NOW()
+             WHERE dispatch_id = ? AND organization_id = ?`,
+            [
+              args.transporter_name.trim(), args.lr_number.trim(),
+              args.vehicle_number?.trim() || null, args.driver_name?.trim() || null,
+              args.lr_number.trim(),
+              args.bale_count != null ? Number(args.bale_count) : null,
+              args.freight_charges != null ? Number(args.freight_charges) : null,
+              dDate, args.expected_delivery || null, deliveryStatus, args.notes?.trim() || null,
+              dispatchId, orgId
+            ]
+          )
+        } else {
+          const ins = await conn.query(
+            `INSERT INTO dispatches
+                (organization_id, order_id, transporter_name, lr_number, vehicle_number,
+                 driver_name, tracking_number, bale_count, freight_charges,
+                 dispatch_date, expected_delivery, delivery_status, notes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              orgId, args.order_id, args.transporter_name.trim(), args.lr_number.trim(),
+              args.vehicle_number?.trim() || null, args.driver_name?.trim() || null,
+              args.lr_number.trim(),
+              args.bale_count != null ? Number(args.bale_count) : null,
+              Number(args.freight_charges || 0), dDate, args.expected_delivery || null,
+              deliveryStatus, args.notes?.trim() || null
+            ]
+          )
+          dispatchId = Number(ins.insertId)
+        }
+
+        const nextOrderStatus =
+          deliveryStatus === 'delivered' ? 'delivered' :
+          deliveryStatus === 'preparing' ? (order.status === 'confirmed' ? 'packed' : order.status) :
+          'dispatched'
+        await conn.query(
+          `UPDATE orders SET status = ?, updated_at = NOW() WHERE order_id = ? AND organization_id = ?`,
+          [nextOrderStatus, args.order_id, orgId]
+        )
+        await conn.commit()
+        return {
+          success: true,
+          dispatch_id: dispatchId,
+          order_id: args.order_id,
+          order_number: order.order_number,
+          order_status: nextOrderStatus,
+          transporter_name: args.transporter_name.trim(),
+          lr_number: args.lr_number.trim(),
+        }
+      } catch (err) {
+        await conn.rollback()
+        return { error: err.message }
+      } finally {
+        conn.release()
+      }
+    }
+  },
+
+  {
+    name: 'generate_tax_invoice',
+    description: 'Generate a formal GST/VAT Tax Invoice (with dynamic org tax rate and currency) for an order_id or accepted quotation_id.',
+    parameters: {
+      type: 'object',
+      properties: {
+        order_id:     { anyOf: [{ type: 'number' }, { type: 'null' }], description: 'Order ID to invoice.' },
+        quotation_id: { anyOf: [{ type: 'number' }, { type: 'null' }], description: 'Accepted quotation ID if order_id not supplied.' },
+        credit_days:  { anyOf: [{ type: 'number' }, { type: 'null' }] },
+        notes:        { anyOf: [{ type: 'string' }, { type: 'null' }] }
+      },
+      required: []
+    },
+    execute: async (args, db) => {
+      if (!args.order_id && !args.quotation_id) {
+        return { error: 'Either order_id or quotation_id is required.' }
+      }
+      const orgId = getOrgId(1)
+      const conn = await db.getConnection()
+      try {
+        await conn.beginTransaction()
+        let targetOrderId = args.order_id ? Number(args.order_id) : null
+        if (!targetOrderId && args.quotation_id) {
+          const [q] = await conn.query(
+            `SELECT quotation_id, status FROM quotations WHERE quotation_id = ? AND organization_id = ?`,
+            [args.quotation_id, orgId]
+          )
+          if (!q) { await conn.rollback(); return { error: `Quotation #${args.quotation_id} not found.` } }
+          if (q.status !== 'accepted') {
+            await conn.rollback()
+            return { error: 'Quotation must be accepted before generating an invoice.' }
+          }
+          const { order } = await ensureOrderForQuotation(conn, orgId, q.quotation_id)
+          targetOrderId = order.order_id
+        }
+
+        const [ord] = await conn.query(
+          `SELECT o.*, q.total_amount AS quotation_amount
+           FROM orders o
+           LEFT JOIN quotations q ON q.quotation_id = o.quotation_id AND q.organization_id = o.organization_id
+           WHERE o.order_id = ? AND o.organization_id = ?`,
+          [targetOrderId, orgId]
+        )
+        if (!ord) { await conn.rollback(); return { error: `Order #${targetOrderId} not found.` } }
+
+        let retailerId = ord.retailer_id || null
+        if (!retailerId && ord.customer_id) {
+          const matched = await findRetailerForCustomer(conn, orgId, ord.customer_id)
+          retailerId = matched?.retailer_id || null
+        }
+
+        const { invoice, created } = await createInvoiceForSource(conn, orgId, {
+          orderId: targetOrderId,
+          retailerId,
+          customerId: ord.customer_id || null,
+          subtotal: Number(ord.quotation_amount || 0),
+          creditDays: args.credit_days ?? undefined,
+          notes: args.notes || undefined,
+          updateRetailerBalance: true,
+        })
+        await conn.commit()
+        return { success: true, created, invoice }
+      } catch (err) {
+        await conn.rollback()
+        return { error: err.message }
+      } finally {
+        conn.release()
+      }
     }
   }
 ]

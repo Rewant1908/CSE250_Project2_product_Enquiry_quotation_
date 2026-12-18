@@ -75,6 +75,7 @@ export function roundNum(val, decimals = 2) {
 export const DEFAULT_WEAVING_POLICY = Object.freeze({
     sell_uninspected_grey: false,
     allow_concurrent_beam: false,
+    allow_complete_with_hold_rework: false,
 });
 
 export async function getWeavingPolicy(conn, orgId) {
@@ -82,13 +83,14 @@ export async function getWeavingPolicy(conn, orgId) {
         `SELECT setting_key, setting_value
          FROM app_settings
          WHERE organization_id = ?
-           AND setting_key IN ('weaving_sell_uninspected', 'weaving_allow_concurrent_beam')`,
+           AND setting_key IN ('weaving_sell_uninspected', 'weaving_allow_concurrent_beam', 'weaving_allow_complete_with_hold')`,
         [orgId]
     );
     const map = new Map(rows.map((r) => [r.setting_key, r.setting_value]));
     return {
         sell_uninspected_grey: map.get('weaving_sell_uninspected') === '1',
         allow_concurrent_beam: map.get('weaving_allow_concurrent_beam') === '1',
+        allow_complete_with_hold_rework: map.get('weaving_allow_complete_with_hold') === '1',
     };
 }
 
@@ -99,6 +101,9 @@ export async function setWeavingPolicy(conn, orgId, updates = {}) {
     }
     if (updates.allow_concurrent_beam !== undefined) {
         pairs.push(['weaving_allow_concurrent_beam', updates.allow_concurrent_beam ? '1' : '0']);
+    }
+    if (updates.allow_complete_with_hold_rework !== undefined) {
+        pairs.push(['weaving_allow_complete_with_hold', updates.allow_complete_with_hold_rework ? '1' : '0']);
     }
     for (const [key, value] of pairs) {
         await conn.query(

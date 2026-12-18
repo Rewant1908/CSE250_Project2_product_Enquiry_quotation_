@@ -132,6 +132,15 @@ export default function WeavingOverviewPanel({
                             />
                             <span>Allow beam across concurrent runs</span>
                         </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: isApprover ? 'pointer' : 'not-allowed' }}>
+                            <input
+                                type="checkbox"
+                                checked={Boolean(policy.allow_complete_with_hold_rework)}
+                                disabled={!isApprover}
+                                onChange={(e) => onTogglePolicy({ allow_complete_with_hold_rework: e.target.checked })}
+                            />
+                            <span>Allow completing orders with hold/rework rolls</span>
+                        </label>
                     </div>
                 </div>
             </div>

@@ -31,6 +31,13 @@ describe('Weaving Pilot Readiness & Audit Fixes', () => {
     let loom1Id;
     let loom2Id;
     let orderId;
+    let order2Id;
+    let beam1Id;
+    let beam2Id;
+    let coneWeftSpecId;
+    let coneWeftLotId;
+    let mixedConstId;
+    let mixedOrderId;
     let rollHoldId;
     let rollUninspId;
     let holdThanId;
@@ -93,6 +100,10 @@ describe('Weaving Pilot Readiness & Audit Fixes', () => {
 
     after(async () => {
         try {
+            await pool.query(
+                `DELETE FROM app_settings WHERE organization_id = ? AND setting_key IN ('weaving_sell_uninspected', 'weaving_allow_concurrent_beam', 'weaving_allow_complete_with_hold')`,
+                [orgId]
+            ).catch(() => {});
             for (const tid of txIds) {
                 await pool.query('DELETE FROM transactions WHERE transaction_id = ?', [tid]).catch(() => {});
             }
@@ -104,13 +115,14 @@ describe('Weaving Pilot Readiness & Audit Fixes', () => {
             }
             await pool.query('DELETE FROM weaving_roll_inspections WHERE roll_id IN (?, ?)', [rollHoldId || -1, rollUninspId || -1]).catch(() => {});
             await pool.query('DELETE FROM weaving_grey_rolls WHERE roll_id IN (?, ?)', [rollHoldId || -1, rollUninspId || -1]).catch(() => {});
-            await pool.query('DELETE FROM weaving_cost_entries WHERE production_order_id = ?', [orderId || -1]).catch(() => {});
-            await pool.query('DELETE FROM yarn_movements WHERE yarn_lot_id IN (?, ?)', [lot1Id || -1, qLotId || -1]).catch(() => {});
-            await pool.query('DELETE FROM weaving_shift_entries WHERE production_order_id = ?', [orderId || -1]).catch(() => {});
-            await pool.query('DELETE FROM weaving_production_orders WHERE production_order_id = ?', [orderId || -1]).catch(() => {});
-            await pool.query('DELETE FROM fabric_constructions WHERE construction_id = ?', [constId || -1]).catch(() => {});
-            await pool.query('DELETE FROM yarn_lots WHERE yarn_lot_id IN (?, ?)', [lot1Id || -1, qLotId || -1]).catch(() => {});
-            await pool.query('DELETE FROM yarn_specs WHERE yarn_spec_id IN (?, ?)', [warpSpecId || -1, weftSpecId || -1]).catch(() => {});
+            await pool.query('DELETE FROM weaving_cost_entries WHERE production_order_id IN (?, ?, ?)', [orderId || -1, order2Id || -1, mixedOrderId || -1]).catch(() => {});
+            await pool.query('DELETE FROM yarn_movements WHERE yarn_lot_id IN (?, ?, ?)', [lot1Id || -1, qLotId || -1, coneWeftLotId || -1]).catch(() => {});
+            await pool.query('DELETE FROM weaving_shift_entries WHERE production_order_id IN (?, ?, ?)', [orderId || -1, order2Id || -1, mixedOrderId || -1]).catch(() => {});
+            await pool.query('DELETE FROM weaving_beams WHERE beam_id IN (?, ?)', [beam1Id || -1, beam2Id || -1]).catch(() => {});
+            await pool.query('DELETE FROM weaving_production_orders WHERE production_order_id IN (?, ?, ?)', [orderId || -1, order2Id || -1, mixedOrderId || -1]).catch(() => {});
+            await pool.query('DELETE FROM fabric_constructions WHERE construction_id IN (?, ?)', [constId || -1, mixedConstId || -1]).catch(() => {});
+            await pool.query('DELETE FROM yarn_lots WHERE yarn_lot_id IN (?, ?, ?)', [lot1Id || -1, qLotId || -1, coneWeftLotId || -1]).catch(() => {});
+            await pool.query('DELETE FROM yarn_specs WHERE yarn_spec_id IN (?, ?, ?)', [warpSpecId || -1, weftSpecId || -1, coneWeftSpecId || -1]).catch(() => {});
             await pool.query('DELETE FROM weaving_looms WHERE loom_id IN (?, ?)', [loom1Id || -1, loom2Id || -1]).catch(() => {});
             if (poId) await pool.query('DELETE FROM purchase_orders WHERE po_id = ?', [poId]).catch(() => {});
             if (supplierId) await pool.query('DELETE FROM suppliers WHERE supplier_id = ?', [supplierId]).catch(() => {});
@@ -345,6 +357,7 @@ describe('Weaving Pilot Readiness & Audit Fixes', () => {
 
         const recon = await api('GET', `/api/weaving/orders/${orderId}/reconciliation`, tokenStaff);
         assert.equal(recon.status, 200);
+        assert.equal(recon.data.reconciliation.yarn_reconciliation.units_comparable, true);
         assert.equal(recon.data.reconciliation.yarn_reconciliation.store_gross_issued, 30);
         assert.equal(recon.data.reconciliation.yarn_reconciliation.store_adjustment_wastage_net, 5);
         assert.equal(recon.data.reconciliation.yarn_reconciliation.store_net_consumed, 35);
@@ -352,10 +365,185 @@ describe('Weaving Pilot Readiness & Audit Fixes', () => {
         assert.equal(recon.data.reconciliation.output_reconciliation.grey_rolls_received, 55);
         assert.equal(recon.data.reconciliation.output_reconciliation.shift_vs_received_delta, -5);
 
+        // Order cannot complete while Roll 1 was placed back? Roll 1 is 'accepted', Roll 2 is 'accepted' -> completes cleanly
         const compOk = await api('POST', `/api/weaving/orders/${orderId}/transition`, tokenStaff, {
             target_status: 'completed',
         });
         assert.equal(compOk.status, 200);
         assert.equal(compOk.data.order.status, 'completed');
+    });
+
+    it('3. Enforces beam ownership (order & loom) BEFORE shift mutation, splits mixed warp/weft units in reconciliation, and enforces hold/rework completion policy', async () => {
+        // Create Order 2 on Loom 2 with Beam 1 (on Order 2, Loom 2) and Beam 2 (on Order 1, Loom 1)
+        const o2Res = await api('POST', '/api/weaving/orders', tokenStaff, {
+            construction_id: constId,
+            planned_qty: 100,
+            loom_id: loom2Id,
+        });
+        assert.equal(o2Res.status, 201);
+        order2Id = o2Res.data.order.production_order_id;
+        await api('POST', `/api/weaving/orders/${order2Id}/transition`, tokenStaff, { target_status: 'released' });
+
+        beam1Id = (await api('POST', '/api/weaving/beams', tokenStaff, {
+            beam_code: `PBM1-${nonce}`,
+            production_order_id: order2Id,
+            loom_id: loom2Id,
+            planned_length: 100,
+            status: 'assigned',
+        })).data.beam.beam_id;
+
+        beam2Id = (await api('POST', '/api/weaving/beams', tokenStaff, {
+            beam_code: `PBM2-${nonce}`,
+            production_order_id: orderId,
+            loom_id: loom1Id,
+            planned_length: 100,
+            status: 'assigned',
+        })).data.beam.beam_id;
+
+        // Wrong-order beam on shift entry must fail 409 and NOT mutate either beam or order
+        const wrongOrderBeam = await api('POST', '/api/weaving/shifts', tokenStaff, {
+            production_order_id: order2Id,
+            loom_id: loom2Id,
+            beam_id: beam2Id,
+            report_date: '2026-12-18',
+            shift_name: 'A',
+            operator_name: 'Op B',
+            produced_qty: 25,
+        });
+        assert.equal(wrongOrderBeam.status, 409);
+        const [b2Check] = await pool.query('SELECT actual_length, status FROM weaving_beams WHERE beam_id = ?', [beam2Id]);
+        assert.equal(Number(b2Check.actual_length), 0);
+        assert.equal(b2Check.status, 'assigned');
+
+        // Also create an unlinked beam mounted only on loom1Id -> wrong-loom beam fails 409 BEFORE mutation
+        await api('POST', `/api/weaving/beams/${beam1Id}/assign`, tokenStaff, { status: 'prepared' });
+        await pool.query('UPDATE weaving_beams SET production_order_id = NULL, loom_id = ? WHERE beam_id = ?', [loom1Id, beam1Id]);
+        const wrongLoomBeam = await api('POST', '/api/weaving/shifts', tokenStaff, {
+            production_order_id: order2Id,
+            loom_id: loom2Id,
+            beam_id: beam1Id,
+            report_date: '2026-12-18',
+            shift_name: 'A',
+            operator_name: 'Op B',
+            produced_qty: 25,
+        });
+        assert.equal(wrongLoomBeam.status, 409);
+        const [b1AfterBadLoom] = await pool.query('SELECT actual_length, status FROM weaving_beams WHERE beam_id = ?', [beam1Id]);
+        assert.equal(Number(b1AfterBadLoom.actual_length), 0);
+
+        // Mount beam1Id properly on order2Id + loom2Id and post Shift A + duplicate Shift A (no double beam increment)
+        await pool.query('UPDATE weaving_beams SET production_order_id = ?, loom_id = ? WHERE beam_id = ?', [order2Id, loom2Id, beam1Id]);
+        const okShift = await api('POST', '/api/weaving/shifts', tokenStaff, {
+            production_order_id: order2Id,
+            loom_id: loom2Id,
+            beam_id: beam1Id,
+            report_date: '2026-12-18',
+            shift_name: 'A',
+            operator_name: 'Op B',
+            produced_qty: 30,
+        });
+        assert.equal(okShift.status, 201);
+
+        const dupShift = await api('POST', '/api/weaving/shifts', tokenStaff, {
+            production_order_id: order2Id,
+            loom_id: loom2Id,
+            beam_id: beam1Id,
+            report_date: '2026-12-18',
+            shift_name: 'A',
+            operator_name: 'Op B',
+            produced_qty: 15,
+        });
+        assert.equal(dupShift.status, 409);
+        const [b1AfterDup] = await pool.query('SELECT actual_length FROM weaving_beams WHERE beam_id = ?', [beam1Id]);
+        assert.equal(Number(b1AfterDup.actual_length), 30, 'Duplicate shift must not alter beam actual_length');
+
+        // Receive & inspect a roll as 'hold' on order2 -> blocks completion until policy permits or QC clears
+        const rHold2 = await api('POST', '/api/weaving/rolls', tokenStaff, {
+            production_order_id: order2Id,
+            roll_code: `PGR-HOLD2-${nonce}`,
+            measured_length: 30,
+        });
+        const hRollId = rHold2.data.roll.roll_id;
+        await api('POST', `/api/weaving/rolls/${hRollId}/inspect`, tokenStaff, {
+            inspector_name: 'QC Lead',
+            grade: 'B',
+            disposition: 'hold',
+        });
+
+        const holdCompBlock = await api('POST', `/api/weaving/orders/${order2Id}/transition`, tokenStaff, {
+            target_status: 'completed',
+        });
+        assert.equal(holdCompBlock.status, 409);
+        assert.equal(holdCompBlock.data.code, 'OPEN_HOLD_REWORK_ROLLS');
+
+        // Owner enables allow_complete_with_hold_rework -> order2 completes cleanly
+        assert.equal((await api('PUT', '/api/weaving/config', tokenOwner, { allow_complete_with_hold_rework: true })).status, 200);
+        const holdCompOk = await api('POST', `/api/weaving/orders/${order2Id}/transition`, tokenStaff, {
+            target_status: 'completed',
+        });
+        assert.equal(holdCompOk.status, 200);
+        assert.equal(holdCompOk.data.order.status, 'completed');
+
+        // Clean extra roll from order2
+        const [hRow] = await pool.query('SELECT than_id FROM weaving_grey_rolls WHERE roll_id = ?', [hRollId]);
+        await pool.query('DELETE FROM weaving_roll_inspections WHERE roll_id = ?', [hRollId]).catch(() => {});
+        if (hRow?.than_id) {
+            await pool.query('DELETE FROM inventory_movements WHERE than_id = ?', [hRow.than_id]).catch(() => {});
+            await pool.query('UPDATE weaving_grey_rolls SET than_id = NULL WHERE roll_id = ?', [hRollId]).catch(() => {});
+            await pool.query('DELETE FROM thans WHERE than_id = ?', [hRow.than_id]).catch(() => {});
+        }
+        await pool.query('DELETE FROM weaving_grey_rolls WHERE roll_id = ?', [hRollId]).catch(() => {});
+
+        // Mixed-unit costing & reconciliation: kg warp + cone weft must suppress combined qty/yield
+        coneWeftSpecId = (await api('POST', '/api/weaving/yarn-specs', tokenOwner, {
+            spec_code: `PRFC-${nonce}`,
+            yarn_name: 'Pilot Weft Cones',
+            yarn_count: '30s',
+            unit: 'cone',
+        })).data.spec.yarn_spec_id;
+
+        coneWeftLotId = (await api('POST', '/api/weaving/yarn-lots', tokenStaff, {
+            yarn_spec_id: coneWeftSpecId,
+            lot_code: `LOT-CONE-${nonce}`,
+            received_qty: 20,
+            unit_cost: 400,
+        })).data.lot.yarn_lot_id;
+
+        mixedConstId = (await api('POST', '/api/weaving/constructions', tokenOwner, {
+            construction_code: `PR-MIX-${nonce}`,
+            construction_name: 'Mixed Unit Test Sort',
+            warp_yarn_spec_id: warpSpecId,
+            weft_yarn_spec_id: coneWeftSpecId,
+            target_width_inches: 58,
+        })).data.construction.construction_id;
+
+        mixedOrderId = (await api('POST', '/api/weaving/orders', tokenStaff, {
+            construction_id: mixedConstId,
+            planned_qty: 100,
+        })).data.order.production_order_id;
+        await api('POST', `/api/weaving/orders/${mixedOrderId}/transition`, tokenStaff, { target_status: 'released' });
+
+        await api('POST', '/api/weaving/yarn/issue', tokenStaff, {
+            yarn_lot_id: lot1Id,
+            production_order_id: mixedOrderId,
+            quantity: 10,
+            unit: 'kg',
+        });
+        await api('POST', '/api/weaving/yarn/issue', tokenStaff, {
+            yarn_lot_id: coneWeftLotId,
+            production_order_id: mixedOrderId,
+            quantity: 4,
+            unit: 'cone',
+        });
+
+        const mixRecon = await api('GET', `/api/weaving/orders/${mixedOrderId}/reconciliation`, tokenStaff);
+        assert.equal(mixRecon.status, 200);
+        assert.equal(mixRecon.data.reconciliation.yarn_reconciliation.units_comparable, false);
+        assert.equal(mixRecon.data.reconciliation.yarn_reconciliation.warp.unit, 'kg');
+        assert.equal(mixRecon.data.reconciliation.yarn_reconciliation.warp.store_net_consumed, 10);
+        assert.equal(mixRecon.data.reconciliation.yarn_reconciliation.weft.unit, 'cone');
+        assert.equal(mixRecon.data.reconciliation.yarn_reconciliation.weft.store_net_consumed, 4);
+        assert.equal(mixRecon.data.reconciliation.yarn_reconciliation.store_net_consumed, null);
+        assert.equal(mixRecon.data.reconciliation.yarn_reconciliation.store_vs_shift_diff, null);
     });
 });

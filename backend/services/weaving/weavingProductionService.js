@@ -231,6 +231,22 @@ export async function transitionProductionOrder(pool, orgId, orderId, payload, a
                         'OPEN_UNINSPECTED_ROLLS'
                     );
                 }
+                const policy = await getWeavingPolicy(conn, orgId);
+                if (!policy.allow_complete_with_hold_rework) {
+                    const [holdReworkRow] = await conn.query(
+                        `SELECT COUNT(*) AS cnt
+                         FROM weaving_grey_rolls
+                         WHERE organization_id = ? AND production_order_id = ? AND inspection_status IN ('hold', 'rework')`,
+                        [orgId, orderId]
+                    );
+                    if (Number(holdReworkRow?.cnt || 0) > 0) {
+                        throw new WeavingError(
+                            `Cannot complete order: ${holdReworkRow.cnt} grey roll(s) remain on hold or rework`,
+                            409,
+                            'OPEN_HOLD_REWORK_ROLLS'
+                        );
+                    }
+                }
             }
             sets.push('completed_at = NOW()');
         }
@@ -463,10 +479,17 @@ export async function assignBeam(pool, orgId, beamId, payload, actor = {}) {
 
         if (resolvedOrderId) {
             const [order] = await conn.query(
-                'SELECT production_order_id, loom_id FROM weaving_production_orders WHERE production_order_id = ? AND organization_id = ?',
+                'SELECT production_order_id, loom_id, construction_id FROM weaving_production_orders WHERE production_order_id = ? AND organization_id = ?',
                 [resolvedOrderId, orgId]
             );
             if (!order) throw new WeavingError('Production order not found in organization', 404);
+            if (beam.construction_id && order.construction_id && Number(beam.construction_id) !== Number(order.construction_id)) {
+                throw new WeavingError(
+                    `Beam construction #${beam.construction_id} does not match order construction #${order.construction_id}`,
+                    409,
+                    'BEAM_CONSTRUCTION_MISMATCH'
+                );
+            }
             if (ACTIVE_BEAM_STATUSES.includes(nextStatus) && resolvedLoomId && order.loom_id && Number(order.loom_id) !== resolvedLoomId) {
                 throw new WeavingError(
                     `Beam target loom #${resolvedLoomId} does not match order assigned loom #${order.loom_id}`,
@@ -586,22 +609,31 @@ export async function recordShiftEntry(pool, orgId, payload, actor = {}) {
             );
         }
 
+        let beam = null;
         if (beam_id) {
-            const [beam] = await conn.query(
+            const [beamRow] = await conn.query(
                 'SELECT * FROM weaving_beams WHERE beam_id = ? AND organization_id = ? FOR UPDATE',
                 [beam_id, orgId]
             );
-            if (!beam) throw new WeavingError('Beam not found in organization', 404);
-            if (beam.status === 'scrapped' || beam.status === 'returned') {
-                throw new WeavingError(`Beam "${beam.beam_code}" is "${beam.status}"`, 409);
+            if (!beamRow) throw new WeavingError('Beam not found in organization', 404);
+            if (beamRow.status === 'scrapped' || beamRow.status === 'returned') {
+                throw new WeavingError(`Beam "${beamRow.beam_code}" is "${beamRow.status}"`, 409);
             }
-            const nextActualLen = Math.max(0, roundNum(Number(beam.actual_length || 0) + produced_qty, 2));
-            await conn.query(
-                `UPDATE weaving_beams
-                 SET actual_length = ?, status = CASE WHEN status IN ('prepared','assigned') THEN 'in_use' ELSE status END
-                 WHERE beam_id = ? AND organization_id = ?`,
-                [nextActualLen, beam_id, orgId]
-            );
+            if (beamRow.production_order_id && Number(beamRow.production_order_id) !== production_order_id) {
+                throw new WeavingError(
+                    `Beam "${beamRow.beam_code}" belongs to production order #${beamRow.production_order_id}, not #${production_order_id}`,
+                    409,
+                    'BEAM_ORDER_MISMATCH'
+                );
+            }
+            if (beamRow.loom_id && Number(beamRow.loom_id) !== loom_id) {
+                throw new WeavingError(
+                    `Beam "${beamRow.beam_code}" is mounted on loom #${beamRow.loom_id}, not loom #${loom_id}`,
+                    409,
+                    'BEAM_LOOM_MISMATCH'
+                );
+            }
+            beam = beamRow;
         }
 
         if (entry_type === 'production') {
@@ -633,6 +665,19 @@ export async function recordShiftEntry(pool, orgId, payload, actor = {}) {
         const nextProduced = roundNum(Number(order.produced_qty) + produced_qty, 2);
         if (nextProduced < 0) {
             throw new WeavingError('Correction would make order produced_qty negative', 409, 'NEGATIVE_PRODUCED_QTY');
+        }
+
+        if (beam) {
+            const nextActualLen = Math.max(0, roundNum(Number(beam.actual_length || 0) + produced_qty, 2));
+            await conn.query(
+                `UPDATE weaving_beams
+                 SET actual_length = ?,
+                     production_order_id = COALESCE(production_order_id, ?),
+                     loom_id = COALESCE(loom_id, ?),
+                     status = CASE WHEN status IN ('prepared','assigned') THEN 'in_use' ELSE status END
+                 WHERE beam_id = ? AND organization_id = ?`,
+                [nextActualLen, production_order_id, loom_id, beam.beam_id, orgId]
+            );
         }
 
         const ins = await conn.query(

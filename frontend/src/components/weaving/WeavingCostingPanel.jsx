@@ -136,17 +136,47 @@ export default function WeavingCostingPanel({
                     {reconciliation && (
                         <div className="card" style={{ margin: 0 }}>
                             <h4 style={{ marginTop: 0 }}>End-to-End Material &amp; Stock Reconciliation</h4>
+                            {!reconciliation.yarn_reconciliation.units_comparable && (
+                                <p style={{ color: '#b45309', fontSize: '0.85rem', marginTop: 0 }}>
+                                    <strong>Mixed Yarn Units:</strong> {reconciliation.yarn_reconciliation.unit_comparison_note}
+                                </p>
+                            )}
                             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '16px' }}>
                                 <div>
-                                    <strong>Yarn Funnel (Store vs Floor)</strong>
+                                    <strong>Yarn Funnel (Separate Warp &amp; Weft Units)</strong>
                                     <table className="detail-table" style={{ marginTop: '6px' }}>
+                                        <thead><tr><th>Stream</th><th>Store Net</th><th>Shift Reported</th><th>Est. Planned</th><th>Store − Shift</th></tr></thead>
                                         <tbody>
-                                            <tr><td>[ESTIMATE] Planned Warp + Weft</td><td>{reconciliation.yarn_reconciliation.planned_estimate_total}</td></tr>
-                                            <tr><td>Store Gross Issued</td><td>{reconciliation.yarn_reconciliation.store_gross_issued}</td></tr>
-                                            <tr><td>Store Returned</td><td>{reconciliation.yarn_reconciliation.store_returned}</td></tr>
-                                            <tr><td>Store Adjustments / Wastage Net</td><td>{reconciliation.yarn_reconciliation.store_adjustment_wastage_net}</td></tr>
-                                            <tr><td><strong>[ACTUAL] Net Consumed (Store)</strong></td><td><strong>{reconciliation.yarn_reconciliation.store_net_consumed}</strong></td></tr>
-                                            <tr><td>Shift Reported Yarn + Waste</td><td>{reconciliation.yarn_reconciliation.shift_reported_yarn_total} (waste {reconciliation.yarn_reconciliation.shift_reported_waste})</td></tr>
+                                            <tr>
+                                                <td>Warp ({reconciliation.yarn_reconciliation.warp.unit})</td>
+                                                <td><strong>{reconciliation.yarn_reconciliation.warp.store_net_consumed}</strong></td>
+                                                <td>{reconciliation.yarn_reconciliation.warp.shift_reported_consumed}</td>
+                                                <td>[{reconciliation.yarn_reconciliation.warp.planned_estimate}]</td>
+                                                <td>{reconciliation.yarn_reconciliation.warp.store_vs_shift_diff}</td>
+                                            </tr>
+                                            <tr>
+                                                <td>Weft ({reconciliation.yarn_reconciliation.weft.unit})</td>
+                                                <td><strong>{reconciliation.yarn_reconciliation.weft.store_net_consumed}</strong></td>
+                                                <td>{reconciliation.yarn_reconciliation.weft.shift_reported_consumed}</td>
+                                                <td>[{reconciliation.yarn_reconciliation.weft.planned_estimate}]</td>
+                                                <td>{reconciliation.yarn_reconciliation.weft.store_vs_shift_diff}</td>
+                                            </tr>
+                                            {reconciliation.yarn_reconciliation.units_comparable && (
+                                                <tr>
+                                                    <td><strong>Combined ({reconciliation.yarn_reconciliation.warp_unit})</strong></td>
+                                                    <td><strong>{reconciliation.yarn_reconciliation.store_net_consumed}</strong></td>
+                                                    <td>{reconciliation.yarn_reconciliation.shift_reported_yarn_total}</td>
+                                                    <td>[{reconciliation.yarn_reconciliation.planned_estimate_total}]</td>
+                                                    <td>{reconciliation.yarn_reconciliation.store_vs_shift_diff}</td>
+                                                </tr>
+                                            )}
+                                            <tr>
+                                                <td colSpan="5" style={{ fontSize: '0.8rem', opacity: 0.85 }}>
+                                                    Shift Waste: {reconciliation.yarn_reconciliation.shift_reported_waste} ·
+                                                    Warp Yield: {costing.yield_and_waste.output_per_warp_unit ?? '—'} {reconciliation.unit}/{reconciliation.yarn_reconciliation.warp_unit} ·
+                                                    Weft Yield: {costing.yield_and_waste.output_per_weft_unit ?? '—'} {reconciliation.unit}/{reconciliation.yarn_reconciliation.weft_unit}
+                                                </td>
+                                            </tr>
                                         </tbody>
                                     </table>
                                 </div>

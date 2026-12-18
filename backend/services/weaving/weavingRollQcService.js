@@ -31,10 +31,15 @@ export async function computeOrderCosting(conn, orgId, orderId) {
         `SELECT wpo.*,
                 fc.construction_code, fc.construction_name, fc.warp_qty_per_output, fc.weft_qty_per_output,
                 fc.warp_yarn_spec_id, fc.weft_yarn_spec_id, fc.product_id,
-                fc.target_width_inches, fc.target_gsm
+                fc.target_width_inches, fc.target_gsm,
+                wy.unit AS warp_unit, fy.unit AS weft_unit
          FROM weaving_production_orders wpo
          JOIN fabric_constructions fc
            ON fc.construction_id = wpo.construction_id AND fc.organization_id = wpo.organization_id
+         JOIN yarn_specs wy
+           ON wy.yarn_spec_id = fc.warp_yarn_spec_id AND wy.organization_id = fc.organization_id
+         JOIN yarn_specs fy
+           ON fy.yarn_spec_id = fc.weft_yarn_spec_id AND fy.organization_id = fc.organization_id
          WHERE wpo.production_order_id = ? AND wpo.organization_id = ?`,
         [orderId, orgId]
     );
@@ -131,7 +136,10 @@ export async function computeOrderCosting(conn, orgId, orderId) {
         [orgId, orderId]
     );
 
-    const netTotalYarn = roundNum(netWarpQty + netWeftQty + netOtherYarnQty, 3);
+    const warpUnit = order.warp_unit || 'kg';
+    const weftUnit = order.weft_unit || 'kg';
+    const unitsComparable = warpUnit === weftUnit && Math.abs(netOtherYarnQty) < 1e-6;
+    const netTotalYarn = unitsComparable ? roundNum(netWarpQty + netWeftQty, 3) : null;
     const totalReceivedLength = roundNum(rollAgg?.total_received_length || 0, 2);
     const acceptedLength = roundNum(rollAgg?.accepted_length || 0, 2);
     const rejectedLength = roundNum(rollAgg?.rejected_length || 0, 2);
@@ -142,8 +150,9 @@ export async function computeOrderCosting(conn, orgId, orderId) {
     const costPerUnit = outputBasisQty > 0 && totalRecordedCost > 0 ? roundNum(totalRecordedCost / outputBasisQty, 2) : null;
     const costPerAcceptedUnit = acceptedLength > 0 && totalRecordedCost > 0 ? roundNum(totalRecordedCost / acceptedLength, 2) : null;
 
+    const hasYarnActivity = roundNum(netWarpQty + netWeftQty + netOtherYarnQty, 3) > 0;
     const missingComponents = [];
-    if (netTotalYarn <= 0) missingComponents.push('yarn_issues');
+    if (!hasYarnActivity) missingComponents.push('yarn_issues');
     if (missingCostLots.size > 0) missingComponents.push(`yarn_unit_cost_missing_for_lots:${[...missingCostLots].join(',')}`);
     if (conversionByType.labor === 0) missingComponents.push('labor');
     if (conversionByType.overhead === 0) missingComponents.push('overhead');
@@ -153,6 +162,8 @@ export async function computeOrderCosting(conn, orgId, orderId) {
         production_order_id: order.production_order_id,
         order_number: order.order_number,
         unit: order.unit,
+        warp_yarn_spec_id: order.warp_yarn_spec_id,
+        weft_yarn_spec_id: order.weft_yarn_spec_id,
         planned_qty: Number(order.planned_qty),
         produced_qty: shiftProducedQty,
         received_roll_qty: totalReceivedLength,
@@ -161,6 +172,12 @@ export async function computeOrderCosting(conn, orgId, orderId) {
         roll_count: Number(rollAgg?.roll_count || 0),
         total_weight_kg: roundNum(rollAgg?.total_weight_kg || 0, 3),
         yarn: {
+            warp_unit: warpUnit,
+            weft_unit: weftUnit,
+            units_comparable: unitsComparable,
+            unit_comparison_note: unitsComparable
+                ? `Warp & weft both use "${warpUnit}"`
+                : `Mixed units (warp: "${warpUnit}", weft: "${weftUnit}") — combined physical qty/yield suppressed; use per-stream warp & weft metrics and currency costs.`,
             planned_warp_estimate: Number(order.planned_warp_qty),
             planned_weft_estimate: Number(order.planned_weft_qty),
             actual_warp_net: roundNum(netWarpQty, 3),
@@ -175,9 +192,12 @@ export async function computeOrderCosting(conn, orgId, orderId) {
             lots_missing_cost: [...missingCostLots],
         },
         yield_and_waste: {
-            output_per_yarn_unit: netTotalYarn > 0 && outputBasisQty > 0 ? roundNum(outputBasisQty / netTotalYarn, 3) : null,
+            units_comparable: unitsComparable,
+            output_per_warp_unit: netWarpQty > 0 && outputBasisQty > 0 ? roundNum(outputBasisQty / netWarpQty, 3) : null,
+            output_per_weft_unit: netWeftQty > 0 && outputBasisQty > 0 ? roundNum(outputBasisQty / netWeftQty, 3) : null,
+            output_per_yarn_unit: unitsComparable && netTotalYarn > 0 && outputBasisQty > 0 ? roundNum(outputBasisQty / netTotalYarn, 3) : null,
             reported_waste_qty: roundNum(shiftAgg?.total_waste_qty || 0, 3),
-            waste_pct_of_yarn: netTotalYarn > 0 ? roundNum((Number(shiftAgg?.total_waste_qty || 0) / netTotalYarn) * 100, 2) : null,
+            waste_pct_of_yarn: unitsComparable && netTotalYarn > 0 ? roundNum((Number(shiftAgg?.total_waste_qty || 0) / netTotalYarn) * 100, 2) : null,
             total_downtime_minutes: Number(shiftAgg?.total_downtime_minutes || 0),
         },
         conversion_costs: {
@@ -749,12 +769,23 @@ export async function getOrderReconciliation(pool, orgId, orderId) {
 
         const [yarnAgg] = await conn.query(
             `SELECT
-                COALESCE(SUM(CASE WHEN movement_type='issue' THEN quantity ELSE 0 END), 0) AS gross_issued_qty,
-                COALESCE(SUM(CASE WHEN movement_type='return' THEN quantity ELSE 0 END), 0) AS returned_qty,
-                COALESCE(SUM(CASE WHEN movement_type IN ('adjustment','wastage') THEN -quantity ELSE 0 END), 0) AS adjustment_wastage_net_qty
-             FROM yarn_movements
-             WHERE organization_id = ? AND production_order_id = ?`,
-            [orgId, orderId]
+                COALESCE(SUM(CASE WHEN ym.movement_type='issue' THEN ym.quantity ELSE 0 END), 0) AS gross_issued_qty,
+                COALESCE(SUM(CASE WHEN ym.movement_type='return' THEN ym.quantity ELSE 0 END), 0) AS returned_qty,
+                COALESCE(SUM(CASE WHEN ym.movement_type IN ('adjustment','wastage') THEN -ym.quantity ELSE 0 END), 0) AS adjustment_wastage_net_qty,
+                COALESCE(SUM(CASE WHEN yl.yarn_spec_id = ? AND ym.movement_type='issue' THEN ym.quantity ELSE 0 END), 0) AS warp_issued_qty,
+                COALESCE(SUM(CASE WHEN yl.yarn_spec_id = ? AND ym.movement_type='return' THEN ym.quantity ELSE 0 END), 0) AS warp_returned_qty,
+                COALESCE(SUM(CASE WHEN yl.yarn_spec_id = ? AND ym.movement_type IN ('adjustment','wastage') THEN -ym.quantity ELSE 0 END), 0) AS warp_adj_net_qty,
+                COALESCE(SUM(CASE WHEN yl.yarn_spec_id = ? AND ym.movement_type='issue' THEN ym.quantity ELSE 0 END), 0) AS weft_issued_qty,
+                COALESCE(SUM(CASE WHEN yl.yarn_spec_id = ? AND ym.movement_type='return' THEN ym.quantity ELSE 0 END), 0) AS weft_returned_qty,
+                COALESCE(SUM(CASE WHEN yl.yarn_spec_id = ? AND ym.movement_type IN ('adjustment','wastage') THEN -ym.quantity ELSE 0 END), 0) AS weft_adj_net_qty
+             FROM yarn_movements ym
+             JOIN yarn_lots yl ON yl.yarn_lot_id = ym.yarn_lot_id AND yl.organization_id = ym.organization_id
+             WHERE ym.organization_id = ? AND ym.production_order_id = ?`,
+            [
+                costing.warp_yarn_spec_id, costing.warp_yarn_spec_id, costing.warp_yarn_spec_id,
+                costing.weft_yarn_spec_id, costing.weft_yarn_spec_id, costing.weft_yarn_spec_id,
+                orgId, orderId,
+            ]
         );
 
         const [shiftYarnAgg] = await conn.query(
@@ -788,26 +819,51 @@ export async function getOrderReconciliation(pool, orgId, orderId) {
         const warehouseRem = roundNum(rollAgg?.warehouse_remaining_qty || 0, 2);
         const warehouseDed = roundNum(rollAgg?.warehouse_sold_or_deducted_qty || 0, 2);
 
+        const comparable = costing.yarn.units_comparable;
+        const shiftWarp = roundNum(shiftYarnAgg?.shift_reported_warp || 0, 3);
+        const shiftWeft = roundNum(shiftYarnAgg?.shift_reported_weft || 0, 3);
+
         return {
             production_order_id: costing.production_order_id,
             order_number: costing.order_number,
             unit: costing.unit,
             yarn_reconciliation: {
-                planned_estimate_total: roundNum(costing.yarn.planned_warp_estimate + costing.yarn.planned_weft_estimate, 3),
-                store_gross_issued: roundNum(yarnAgg?.gross_issued_qty || 0, 3),
-                store_returned: roundNum(yarnAgg?.returned_qty || 0, 3),
-                store_adjustment_wastage_net: roundNum(yarnAgg?.adjustment_wastage_net_qty || 0, 3),
+                warp_unit: costing.yarn.warp_unit,
+                weft_unit: costing.yarn.weft_unit,
+                units_comparable: comparable,
+                unit_comparison_note: costing.yarn.unit_comparison_note,
+                warp: {
+                    unit: costing.yarn.warp_unit,
+                    planned_estimate: costing.yarn.planned_warp_estimate,
+                    store_gross_issued: roundNum(yarnAgg?.warp_issued_qty || 0, 3),
+                    store_returned: roundNum(yarnAgg?.warp_returned_qty || 0, 3),
+                    store_adjustment_wastage_net: roundNum(yarnAgg?.warp_adj_net_qty || 0, 3),
+                    store_net_consumed: costing.yarn.actual_warp_net,
+                    shift_reported_consumed: shiftWarp,
+                    store_vs_shift_diff: roundNum(costing.yarn.actual_warp_net - shiftWarp, 3),
+                },
+                weft: {
+                    unit: costing.yarn.weft_unit,
+                    planned_estimate: costing.yarn.planned_weft_estimate,
+                    store_gross_issued: roundNum(yarnAgg?.weft_issued_qty || 0, 3),
+                    store_returned: roundNum(yarnAgg?.weft_returned_qty || 0, 3),
+                    store_adjustment_wastage_net: roundNum(yarnAgg?.weft_adj_net_qty || 0, 3),
+                    store_net_consumed: costing.yarn.actual_weft_net,
+                    shift_reported_consumed: shiftWeft,
+                    store_vs_shift_diff: roundNum(costing.yarn.actual_weft_net - shiftWeft, 3),
+                },
+                planned_estimate_total: comparable
+                    ? roundNum(costing.yarn.planned_warp_estimate + costing.yarn.planned_weft_estimate, 3)
+                    : null,
+                store_gross_issued: comparable ? roundNum(yarnAgg?.gross_issued_qty || 0, 3) : null,
+                store_returned: comparable ? roundNum(yarnAgg?.returned_qty || 0, 3) : null,
+                store_adjustment_wastage_net: comparable ? roundNum(yarnAgg?.adjustment_wastage_net_qty || 0, 3) : null,
                 store_net_consumed: costing.yarn.actual_total_net,
-                shift_reported_yarn_total: roundNum(
-                    Number(shiftYarnAgg?.shift_reported_warp || 0) + Number(shiftYarnAgg?.shift_reported_weft || 0),
-                    3
-                ),
+                shift_reported_yarn_total: comparable ? roundNum(shiftWarp + shiftWeft, 3) : null,
                 shift_reported_waste: roundNum(shiftYarnAgg?.shift_reported_waste || 0, 3),
-                store_vs_shift_diff: roundNum(
-                    costing.yarn.actual_total_net -
-                    (Number(shiftYarnAgg?.shift_reported_warp || 0) + Number(shiftYarnAgg?.shift_reported_weft || 0)),
-                    3
-                ),
+                store_vs_shift_diff: comparable
+                    ? roundNum(costing.yarn.actual_total_net - (shiftWarp + shiftWeft), 3)
+                    : null,
             },
             output_reconciliation: {
                 planned_qty: costing.planned_qty,

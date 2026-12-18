@@ -76,9 +76,11 @@ app.use(cors({
 // ── Rate limiting ───────────────────────────────────────────────────────────
 const globalLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: config.rateLimit.global,
+    max: config.isTest ? 50000 : config.rateLimit.global,
     standardHeaders: true,
     legacyHeaders: false,
+    skip: (req) => req.path === '/health' || req.path === '/ready',
+    message: { error: 'Too many requests, please try again later', code: 'RATE_LIMITED' },
 });
 app.use(globalLimiter);
 

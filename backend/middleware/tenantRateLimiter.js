@@ -4,7 +4,9 @@
 import * as cache from '../cache.js'
 
 const WINDOW_MS = 60 * 1000 // 1 minute
-const DEFAULT_MAX_PER_MIN = Number(process.env.TENANT_RATE_LIMIT_PER_MIN || 300)
+const DEFAULT_MAX_PER_MIN = Number(
+    process.env.TENANT_RATE_LIMIT_PER_MIN || (process.env.NODE_ENV === 'test' ? 5000 : 1000)
+)
 
 const localBuckets = new Map()
 
@@ -16,9 +18,10 @@ export function createTenantRateLimiter({ maxPerWindow = DEFAULT_MAX_PER_MIN, wi
     return async function tenantRateLimiter(req, res, next) {
         if (req.path === '/health' || req.path === '/ready') return next()
 
+        const ns = process.env.NODE_ENV === 'test' ? 'rl:test' : 'rl'
         const tenantKey = req.orgId
-            ? `rl:t:${req.orgId}`
-            : `rl:ip:${req.ip || 'unknown'}`
+            ? `${ns}:t:${req.orgId}`
+            : `${ns}:ip:${req.ip || 'unknown'}`
 
         const now = Date.now()
         try {

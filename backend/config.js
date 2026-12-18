@@ -57,7 +57,7 @@ const schema = z.object({
     ALLOWED_ORIGIN:  z.string().optional(),
     FRONTEND_URL:    z.string().default('http://localhost:5173'),
 
-    RATE_LIMIT_GLOBAL: int(500),   // per 15 minutes per IP
+    RATE_LIMIT_GLOBAL: int(3000),  // per 15 minutes per IP (SPA opens multi-request tabs)
     RATE_LIMIT_AUTH:   int(10),    // per minute per IP
 
     // Background jobs: run the BullMQ worker inside the API process.

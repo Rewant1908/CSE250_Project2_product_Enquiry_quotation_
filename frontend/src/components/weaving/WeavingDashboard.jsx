@@ -35,6 +35,12 @@ export default function WeavingDashboard({ user }) {
     const [beams, setBeams] = useState([])
     const [movements, setMovements] = useState([])
     const [rolls, setRolls] = useState([])
+    const [qualityAnalytics, setQualityAnalytics] = useState(null)
+    const [products, setProducts] = useState([])
+    const [suppliers, setSuppliers] = useState([])
+    const [purchaseOrders, setPurchaseOrders] = useState([])
+    const [salesOrders, setSalesOrders] = useState([])
+    const [customers, setCustomers] = useState([])
 
     const isApprover = user?.role === 'owner' || user?.role === 'admin'
     const isInternalAllowed = ['owner', 'admin', 'staff'].includes(user?.role)
@@ -47,7 +53,7 @@ export default function WeavingDashboard({ user }) {
         if (!isInternalAllowed) { setLoading(false); return }
         setLoading(true)
         try {
-            const [ov, ys, yl, fc, lm, dc, ord, bm, mv, rl] = await Promise.all([
+            const [ov, ys, yl, fc, lm, dc, ord, bm, mv, rl, qa, pr] = await Promise.all([
                 API.get('/weaving/overview'),
                 API.get('/weaving/yarn-specs'),
                 API.get('/weaving/yarn-lots'),
@@ -58,6 +64,8 @@ export default function WeavingDashboard({ user }) {
                 API.get('/weaving/beams'),
                 API.get('/weaving/yarn-movements'),
                 API.get('/weaving/rolls'),
+                API.get('/weaving/quality/analytics').catch(() => ({ data: null })),
+                API.get('/products').catch(() => ({ data: [] })),
             ])
             setOverview(ov.data)
             setYarnSpecs(ys.data.rows || [])
@@ -69,12 +77,27 @@ export default function WeavingDashboard({ user }) {
             setBeams(bm.data.rows || [])
             setMovements(mv.data.rows || [])
             setRolls(rl.data.rows || [])
+            setQualityAnalytics(qa?.data || null)
+            setProducts(Array.isArray(pr?.data) ? pr.data : [])
+
+            if (isApprover) {
+                const [sup, po, so, cust] = await Promise.all([
+                    API.get('/suppliers').catch(() => ({ data: [] })),
+                    API.get('/suppliers/purchase-orders').catch(() => ({ data: [] })),
+                    API.get('/orders').catch(() => ({ data: [] })),
+                    API.get('/customers').catch(() => ({ data: [] })),
+                ])
+                setSuppliers(Array.isArray(sup?.data) ? sup.data : sup?.data?.rows || [])
+                setPurchaseOrders(Array.isArray(po?.data) ? po.data : po?.data?.rows || [])
+                setSalesOrders(Array.isArray(so?.data) ? so.data : so?.data?.rows || [])
+                setCustomers(Array.isArray(cust?.data) ? cust.data : cust?.data?.rows || [])
+            }
         } catch (err) {
             notify('error', err?.response?.data?.error || 'Failed to load weaving data')
         } finally {
             setLoading(false)
         }
-    }, [isInternalAllowed, notify])
+    }, [isInternalAllowed, isApprover, notify])
 
     useEffect(() => {
         refreshAll()
@@ -165,6 +188,9 @@ export default function WeavingDashboard({ user }) {
                     constructions={constructions}
                     looms={looms}
                     defectCodes={defectCodes}
+                    products={products}
+                    suppliers={suppliers}
+                    purchaseOrders={purchaseOrders}
                     canManageMasters={isApprover}
                     onRefresh={refreshAll}
                     onNotify={notify}
@@ -177,6 +203,8 @@ export default function WeavingDashboard({ user }) {
                     constructions={constructions}
                     looms={looms}
                     beams={beams}
+                    salesOrders={salesOrders}
+                    customers={customers}
                     selectedOrderId={selectedOrderId}
                     setSelectedOrderId={setSelectedOrderId}
                     isApprover={isApprover}
@@ -214,6 +242,7 @@ export default function WeavingDashboard({ user }) {
                     orders={orders}
                     beams={beams}
                     defectCodes={defectCodes}
+                    qualityAnalytics={qualityAnalytics}
                     onRefresh={refreshAll}
                     onNotify={notify}
                 />

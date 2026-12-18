@@ -300,10 +300,25 @@ router.get('/orders/:id', checkPermission('WEAVING_VIEW'), async (req, res) => {
 
 router.post('/orders/:id/transition', checkPermission('WEAVING_PLAN_ORDER'), async (req, res) => {
     try {
+        if (req.body?.force_complete && !hasPerm(req, 'WEAVING_APPROVE_EXCEPTION')) {
+            return res.status(403).json({
+                success: false,
+                error: 'force_complete requires WEAVING_APPROVE_EXCEPTION permission',
+            });
+        }
         const order = await production.transitionProductionOrder(pool, currentOrgId(req), Number(req.params.id), req.body || {}, actorFromReq(req));
         res.json({ success: true, order });
     } catch (err) {
         handleError(res, err, 'POST /orders/:id/transition');
+    }
+});
+
+router.get('/orders/:id/reconciliation', checkPermission('WEAVING_VIEW'), async (req, res) => {
+    try {
+        const reconciliation = await rollQc.getOrderReconciliation(pool, currentOrgId(req), Number(req.params.id));
+        res.json({ success: true, reconciliation });
+    } catch (err) {
+        handleError(res, err, 'GET /orders/:id/reconciliation');
     }
 });
 

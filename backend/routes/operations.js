@@ -619,13 +619,14 @@ router.post('/bundles', checkPermission('MANAGE_PRODUCTS'), async (req, res) => 
         const rolls = await conn.query(
             `SELECT than_id, than_code, fabric_type, remaining_stock, selling_price, bundle_id
              FROM thans
-             WHERE than_id IN (${placeholders}) AND organization_id = ? AND remaining_stock > 0
+             WHERE than_id IN (${placeholders}) AND organization_id = ?
+               AND remaining_stock > 0 AND status = 'available' AND bundle_id IS NULL
              FOR UPDATE`,
             [...ids, orgId]
         );
         if (rolls.length !== ids.length) {
             await conn.rollback();
-            return res.status(404).json({ error: 'One or more thans were not found or have zero remaining stock' });
+            return res.status(409).json({ error: 'One or more thans were not found, already bundled, out of stock, or not sellable (must have status = available)' });
         }
 
         const totalMeters = Math.round(rolls.reduce((s, r) => s + Number(r.remaining_stock || 0), 0) * 100) / 100;

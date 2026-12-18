@@ -39,8 +39,8 @@ export const inventoryTools = [
                 p.product_name, p.category,
                 t.cost_per_meter, t.selling_price
          FROM   thans t
-         JOIN   products p ON p.product_id = t.product_id
-         WHERE  t.remaining_stock < ? AND t.status != 'sold' AND t.organization_id = ?
+         LEFT JOIN products p ON p.product_id = t.product_id AND p.organization_id = t.organization_id
+         WHERE  t.remaining_stock < ? AND t.status = 'available' AND t.organization_id = ?
          ORDER  BY t.remaining_stock ASC
          LIMIT  50`,
         [threshold, orgId]
@@ -81,9 +81,10 @@ export const inventoryTools = [
                 t.cost_per_meter, t.selling_price,
                 DATEDIFF(NOW(), t.updated_at) AS days_idle
          FROM   thans t
-         JOIN   products p ON p.product_id = t.product_id
+         LEFT JOIN products p ON p.product_id = t.product_id AND p.organization_id = t.organization_id
          WHERE  ${speedCondition}
            AND  t.remaining_stock > 0
+           AND  t.status = 'available'
            AND  t.organization_id = ?
          ORDER  BY
            CASE t.movement_speed WHEN 'dead' THEN 0 ELSE 1 END,
@@ -104,15 +105,15 @@ export const inventoryTools = [
     execute: async (_args, db) => {
       const orgId = getOrgId(1)
       const rows = await db.query(
-        `SELECT p.category,
+        `SELECT COALESCE(p.category, 'Grey / Unlinked') AS category,
                 COUNT(t.than_id)              AS bale_count,
                 SUM(t.remaining_stock)        AS total_stock,
                 ROUND(AVG(t.selling_price), 2) AS avg_selling_price,
                 ROUND(AVG(t.cost_per_meter), 2) AS avg_cost_price
          FROM   thans t
-         JOIN   products p ON p.product_id = t.product_id
-         WHERE  t.status != 'sold' AND t.organization_id = ?
-         GROUP  BY p.category
+         LEFT JOIN products p ON p.product_id = t.product_id AND p.organization_id = t.organization_id
+         WHERE  t.status = 'available' AND t.organization_id = ?
+         GROUP  BY COALESCE(p.category, 'Grey / Unlinked')
          ORDER  BY total_stock DESC`,
         [orgId]
       )
@@ -143,11 +144,12 @@ export const inventoryTools = [
                 t.cost_per_meter, t.selling_price,
                 t.updated_at
          FROM   thans t
-         JOIN   products p ON p.product_id = t.product_id
-         WHERE  (p.product_name LIKE ? OR p.category LIKE ?
-              OR t.fabric_type LIKE ? OR t.color LIKE ? OR t.design LIKE ?
+         LEFT JOIN products p ON p.product_id = t.product_id AND p.organization_id = t.organization_id
+         WHERE  (COALESCE(p.product_name, '') LIKE ? OR COALESCE(p.category, '') LIKE ?
+              OR t.fabric_type LIKE ? OR COALESCE(t.color, '') LIKE ? OR COALESCE(t.design, '') LIKE ?
               OR t.than_code LIKE ? OR COALESCE(t.shade_lot, '') LIKE ?)
-           AND  t.status NOT IN ('sold', 'sold_out')
+           AND  t.status = 'available'
+           AND  t.remaining_stock > 0
            AND  t.organization_id = ?
          ORDER  BY t.remaining_stock DESC
          LIMIT  30`,
@@ -184,8 +186,8 @@ export const inventoryTools = [
           `SELECT im.movement_id, im.movement_type, im.quantity, im.movement_date,
                   im.notes, t.fabric_type, t.color, p.product_name
            FROM   inventory_movements im
-           JOIN   thans t    ON t.than_id    = im.than_id
-           JOIN   products p ON p.product_id = t.product_id
+           JOIN   thans t    ON t.than_id    = im.than_id AND t.organization_id = im.organization_id
+           LEFT JOIN products p ON p.product_id = t.product_id AND p.organization_id = t.organization_id
            WHERE  im.than_id = ? AND im.organization_id = ?
            ORDER  BY im.movement_date DESC
            LIMIT  ?`,
@@ -197,8 +199,8 @@ export const inventoryTools = [
         `SELECT im.movement_id, im.movement_type, im.quantity, im.movement_date,
                 im.notes, t.fabric_type, t.color, p.product_name, p.category
          FROM   inventory_movements im
-         JOIN   thans t    ON t.than_id    = im.than_id
-         JOIN   products p ON p.product_id = t.product_id
+         JOIN   thans t    ON t.than_id    = im.than_id AND t.organization_id = im.organization_id
+         LEFT JOIN products p ON p.product_id = t.product_id AND p.organization_id = t.organization_id
          WHERE  im.organization_id = ?
          ORDER  BY im.movement_date DESC
          LIMIT  ?`,

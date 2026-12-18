@@ -7,6 +7,7 @@ export default function WeavingRollsQcPanel({
     orders,
     beams,
     defectCodes,
+    qualityAnalytics = null,
     onRefresh,
     onNotify,
 }) {
@@ -186,6 +187,46 @@ export default function WeavingRollsQcPanel({
                             </tbody>
                         </table>
                     ) : <p style={{ opacity: 0.7 }}>No inspections recorded yet.</p>}
+                </div>
+            )}
+
+            {qualityAnalytics && (qualityAnalytics.by_loom?.length > 0 || qualityAnalytics.by_order?.length > 0) && (
+                <div className="card" style={{ margin: 0 }}>
+                    <h3 style={{ marginTop: 0 }}>Defect &amp; Quality Trends</h3>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px' }}>
+                        <div>
+                            <h4 style={{ marginTop: 0 }}>By Loom</h4>
+                            <table className="detail-table">
+                                <thead><tr><th>Loom</th><th>Inspected Rolls</th><th>Total Defects</th><th>Rejected Rolls</th></tr></thead>
+                                <tbody>
+                                    {(qualityAnalytics.by_loom || []).map((row) => (
+                                        <tr key={row.loom_code}>
+                                            <td><strong>{row.loom_code}</strong></td>
+                                            <td>{row.inspected_rolls}</td>
+                                            <td>{row.total_defects}</td>
+                                            <td>{row.rejected_rolls}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                        <div>
+                            <h4 style={{ marginTop: 0 }}>By Production Order</h4>
+                            <table className="detail-table">
+                                <thead><tr><th>Order #</th><th>Accepted</th><th>Hold / Rework</th><th>Rejected</th></tr></thead>
+                                <tbody>
+                                    {(qualityAnalytics.by_order || []).map((row) => (
+                                        <tr key={row.production_order_id}>
+                                            <td><strong>{row.order_number}</strong></td>
+                                            <td>{Number(row.accepted_qty || 0).toFixed(2)}</td>
+                                            <td>{Number(row.hold_rework_qty || 0).toFixed(2)}</td>
+                                            <td>{Number(row.rejected_qty || 0).toFixed(2)}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
                 </div>
             )}
         </div>

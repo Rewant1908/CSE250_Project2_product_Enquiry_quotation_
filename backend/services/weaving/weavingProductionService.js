@@ -210,6 +210,28 @@ export async function transitionProductionOrder(pool, orgId, orderId, payload, a
             sets.push('released_at = NOW()');
         }
         if (target_status === 'completed') {
+            if (!payload.force_complete) {
+                if (Number(order.produced_qty || 0) <= 0) {
+                    throw new WeavingError(
+                        'Cannot complete order with zero recorded shift production unless force_complete override is authorized',
+                        409,
+                        'NO_PRODUCTION_RECORDED'
+                    );
+                }
+                const [uninspectedRow] = await conn.query(
+                    `SELECT COUNT(*) AS cnt
+                     FROM weaving_grey_rolls
+                     WHERE organization_id = ? AND production_order_id = ? AND inspection_status = 'uninspected'`,
+                    [orgId, orderId]
+                );
+                if (Number(uninspectedRow?.cnt || 0) > 0) {
+                    throw new WeavingError(
+                        `Cannot complete order: ${uninspectedRow.cnt} grey roll(s) remain uninspected`,
+                        409,
+                        'OPEN_UNINSPECTED_ROLLS'
+                    );
+                }
+            }
             sets.push('completed_at = NOW()');
         }
 
@@ -441,10 +463,17 @@ export async function assignBeam(pool, orgId, beamId, payload, actor = {}) {
 
         if (resolvedOrderId) {
             const [order] = await conn.query(
-                'SELECT production_order_id FROM weaving_production_orders WHERE production_order_id = ? AND organization_id = ?',
+                'SELECT production_order_id, loom_id FROM weaving_production_orders WHERE production_order_id = ? AND organization_id = ?',
                 [resolvedOrderId, orgId]
             );
             if (!order) throw new WeavingError('Production order not found in organization', 404);
+            if (ACTIVE_BEAM_STATUSES.includes(nextStatus) && resolvedLoomId && order.loom_id && Number(order.loom_id) !== resolvedLoomId) {
+                throw new WeavingError(
+                    `Beam target loom #${resolvedLoomId} does not match order assigned loom #${order.loom_id}`,
+                    409,
+                    'BEAM_LOOM_MISMATCH'
+                );
+            }
         }
         if (resolvedLoomId) {
             const [loom] = await conn.query(
@@ -533,8 +562,12 @@ export async function recordShiftEntry(pool, orgId, payload, actor = {}) {
             [production_order_id, orgId]
         );
         if (!order) throw new WeavingError('Production order not found in organization', 404);
-        if (['draft', 'cancelled'].includes(order.status)) {
-            throw new WeavingError(`Cannot log shift production on order in "${order.status}" status`, 409, 'INVALID_ORDER_STATUS');
+        if (['draft', 'planned', 'cancelled'].includes(order.status)) {
+            throw new WeavingError(
+                `Order "${order.order_number}" must be released before logging shift production (current status: "${order.status}")`,
+                409,
+                'INVALID_ORDER_STATUS'
+            );
         }
         if (order.status === 'completed' && entry_type !== 'correction') {
             throw new WeavingError('Order is already completed; only corrective adjustments are permitted', 409, 'ORDER_COMPLETED');
@@ -545,6 +578,13 @@ export async function recordShiftEntry(pool, orgId, payload, actor = {}) {
             [loom_id, orgId]
         );
         if (!loom) throw new WeavingError('Loom not found in organization', 404);
+        if (order.loom_id && Number(order.loom_id) !== loom_id) {
+            throw new WeavingError(
+                `Shift loom #${loom_id} does not match order "${order.order_number}" assigned loom #${order.loom_id}`,
+                409,
+                'LOOM_ORDER_MISMATCH'
+            );
+        }
 
         if (beam_id) {
             const [beam] = await conn.query(

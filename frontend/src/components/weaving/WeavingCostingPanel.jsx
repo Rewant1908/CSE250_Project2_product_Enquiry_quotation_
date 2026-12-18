@@ -10,13 +10,21 @@ export default function WeavingCostingPanel({
     onNotify,
 }) {
     const [costing, setCosting] = useState(null)
+    const [reconciliation, setReconciliation] = useState(null)
     const [costForm, setCostForm] = useState({ cost_type: 'labor', amount: '', description: '' })
 
     useEffect(() => {
         let active = true
         if (!selectedOrderId) return
-        API.get(`/weaving/orders/${selectedOrderId}/costing`)
-            .then((res) => { if (active) setCosting(res.data.costing) })
+        Promise.all([
+            API.get(`/weaving/orders/${selectedOrderId}/costing`),
+            API.get(`/weaving/orders/${selectedOrderId}/reconciliation`),
+        ])
+            .then(([cRes, rRes]) => {
+                if (!active) return
+                setCosting(cRes.data.costing)
+                setReconciliation(rRes.data.reconciliation)
+            })
             .catch((err) => { if (active) onNotify('error', err?.response?.data?.error || 'Failed to load costing') })
         return () => { active = false }
     }, [selectedOrderId, onNotify])
@@ -124,6 +132,39 @@ export default function WeavingCostingPanel({
                             </tbody>
                         </table>
                     </div>
+
+                    {reconciliation && (
+                        <div className="card" style={{ margin: 0 }}>
+                            <h4 style={{ marginTop: 0 }}>End-to-End Material &amp; Stock Reconciliation</h4>
+                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '16px' }}>
+                                <div>
+                                    <strong>Yarn Funnel (Store vs Floor)</strong>
+                                    <table className="detail-table" style={{ marginTop: '6px' }}>
+                                        <tbody>
+                                            <tr><td>[ESTIMATE] Planned Warp + Weft</td><td>{reconciliation.yarn_reconciliation.planned_estimate_total}</td></tr>
+                                            <tr><td>Store Gross Issued</td><td>{reconciliation.yarn_reconciliation.store_gross_issued}</td></tr>
+                                            <tr><td>Store Returned</td><td>{reconciliation.yarn_reconciliation.store_returned}</td></tr>
+                                            <tr><td>Store Adjustments / Wastage Net</td><td>{reconciliation.yarn_reconciliation.store_adjustment_wastage_net}</td></tr>
+                                            <tr><td><strong>[ACTUAL] Net Consumed (Store)</strong></td><td><strong>{reconciliation.yarn_reconciliation.store_net_consumed}</strong></td></tr>
+                                            <tr><td>Shift Reported Yarn + Waste</td><td>{reconciliation.yarn_reconciliation.shift_reported_yarn_total} (waste {reconciliation.yarn_reconciliation.shift_reported_waste})</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                                <div>
+                                    <strong>Output Funnel (Shift → Grey Rolls → Warehouse Thans)</strong>
+                                    <table className="detail-table" style={{ marginTop: '6px' }}>
+                                        <tbody>
+                                            <tr><td>Shift Reported Produced</td><td>{reconciliation.output_reconciliation.shift_reported_produced} {reconciliation.unit}</td></tr>
+                                            <tr><td>Grey Rolls Measured Total</td><td>{reconciliation.output_reconciliation.grey_rolls_received} {reconciliation.unit} (Δ {reconciliation.output_reconciliation.shift_vs_received_delta})</td></tr>
+                                            <tr><td>QC Accepted / Uninspected / Hold / Rejected</td><td>{reconciliation.output_reconciliation.qc_breakdown.accepted_qty} / {reconciliation.output_reconciliation.qc_breakdown.uninspected_qty} / {reconciliation.output_reconciliation.qc_breakdown.hold_rework_qty} / {reconciliation.output_reconciliation.qc_breakdown.rejected_qty}</td></tr>
+                                            <tr><td>Warehouse Thans Remaining</td><td>{reconciliation.output_reconciliation.warehouse_thans.remaining_qty} {reconciliation.unit}</td></tr>
+                                            <tr><td>Warehouse Thans Sold / Deducted</td><td>{reconciliation.output_reconciliation.warehouse_thans.sold_or_deducted_qty} {reconciliation.unit}</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    )}
                 </>
             )}
         </div>

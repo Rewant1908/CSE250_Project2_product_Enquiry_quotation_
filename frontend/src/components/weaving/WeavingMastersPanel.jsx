@@ -8,6 +8,9 @@ export default function WeavingMastersPanel({
     constructions,
     looms,
     defectCodes,
+    products = [],
+    suppliers = [],
+    purchaseOrders = [],
     canManageMasters,
     onRefresh,
     onNotify,
@@ -16,10 +19,10 @@ export default function WeavingMastersPanel({
         spec_code: '', yarn_name: '', yarn_count: '40s', unit: 'kg', composition: '100% Cotton', ply: 1, standard_cost_per_unit: '',
     })
     const [lotForm, setLotForm] = useState({
-        yarn_spec_id: '', lot_code: '', received_qty: '', unit_cost: '', warehouse_location: 'YARN_STORE', quality_status: 'approved', reference_doc: '',
+        yarn_spec_id: '', supplier_id: '', po_id: '', lot_code: '', received_qty: '', unit_cost: '', warehouse_location: 'YARN_STORE', quality_status: 'approved', reference_doc: '',
     })
     const [constForm, setConstForm] = useState({
-        construction_code: '', construction_name: '', warp_yarn_spec_id: '', weft_yarn_spec_id: '',
+        construction_code: '', construction_name: '', warp_yarn_spec_id: '', weft_yarn_spec_id: '', product_id: '',
         epi: '60', ppi: '60', target_width_inches: '63', target_gsm: '130',
         warp_qty_per_output: '0.12', weft_qty_per_output: '0.11', shrinkage_allowance_pct: '2.0', output_unit: 'meter',
     })
@@ -134,6 +137,18 @@ export default function WeavingMastersPanel({
                         <option value="approved">QC Approved</option>
                         <option value="quarantine">Quarantine Hold</option>
                     </select>
+                    {suppliers.length > 0 && (
+                        <select className="input" value={lotForm.supplier_id} onChange={(e) => setLotForm({ ...lotForm, supplier_id: e.target.value })}>
+                            <option value="">Supplier (optional)</option>
+                            {suppliers.map((s) => <option key={s.supplier_id} value={s.supplier_id}>{s.supplier_name}</option>)}
+                        </select>
+                    )}
+                    {purchaseOrders.length > 0 && (
+                        <select className="input" value={lotForm.po_id} onChange={(e) => setLotForm({ ...lotForm, po_id: e.target.value })}>
+                            <option value="">Purchase Order (optional)</option>
+                            {purchaseOrders.map((po) => <option key={po.po_id} value={po.po_id}>{po.po_number}</option>)}
+                        </select>
+                    )}
                     <button className="btn btn-primary" type="submit">Receive Yarn Lot</button>
                 </form>
                 <div style={{ overflowX: 'auto' }}>
@@ -201,6 +216,12 @@ export default function WeavingMastersPanel({
                         <input className="input" type="number" step="0.1" placeholder="Target GSM" value={constForm.target_gsm} onChange={(e) => setConstForm({ ...constForm, target_gsm: e.target.value })} />
                         <input className="input" type="number" step="0.0001" placeholder="Warp/m (est.)" value={constForm.warp_qty_per_output} onChange={(e) => setConstForm({ ...constForm, warp_qty_per_output: e.target.value })} />
                         <input className="input" type="number" step="0.0001" placeholder="Weft/m (est.)" value={constForm.weft_qty_per_output} onChange={(e) => setConstForm({ ...constForm, weft_qty_per_output: e.target.value })} />
+                        {products.length > 0 && (
+                            <select className="input" value={constForm.product_id} onChange={(e) => setConstForm({ ...constForm, product_id: e.target.value })}>
+                                <option value="">Link Catalog Product (optional)</option>
+                                {products.map((p) => <option key={p.product_id} value={p.product_id}>{p.product_name} ({p.category})</option>)}
+                            </select>
+                        )}
                         <button className="btn btn-primary" type="submit">Create / Version Sort</button>
                     </form>
                 )}

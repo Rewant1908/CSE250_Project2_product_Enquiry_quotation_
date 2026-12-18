@@ -7,6 +7,8 @@ export default function WeavingOrdersPanel({
     constructions,
     looms,
     beams,
+    salesOrders = [],
+    customers = [],
     selectedOrderId,
     setSelectedOrderId,
     isApprover,
@@ -17,6 +19,8 @@ export default function WeavingOrdersPanel({
     const [loadingDetail, setLoadingDetail] = useState(false)
     const [createForm, setCreateForm] = useState({
         construction_id: '',
+        sales_order_id: '',
+        customer_id: '',
         planned_qty: '500',
         due_date: '',
         priority: 'normal',
@@ -175,6 +179,18 @@ export default function WeavingOrdersPanel({
                         ))}
                     </select>
                     <input className="input" type="number" step="0.01" min="0" placeholder="Target Selling ₹/unit (opt.)" value={createForm.target_selling_price} onChange={(e) => setCreateForm({ ...createForm, target_selling_price: e.target.value })} />
+                    {salesOrders.length > 0 && (
+                        <select className="input" value={createForm.sales_order_id} onChange={(e) => setCreateForm({ ...createForm, sales_order_id: e.target.value })}>
+                            <option value="">Link Sales Order (optional / make-to-stock)</option>
+                            {salesOrders.map((so) => <option key={so.order_id} value={so.order_id}>{so.order_number} ({so.customer_name || so.status})</option>)}
+                        </select>
+                    )}
+                    {customers.length > 0 && (
+                        <select className="input" value={createForm.customer_id} onChange={(e) => setCreateForm({ ...createForm, customer_id: e.target.value })}>
+                            <option value="">Customer Demand (optional)</option>
+                            {customers.map((c) => <option key={c.customer_id} value={c.customer_id}>{c.customer_name}</option>)}
+                        </select>
+                    )}
                     <button className="btn btn-primary" type="submit">Create Draft Order</button>
                 </form>
                 {estWarp !== null && (
@@ -277,6 +293,8 @@ export default function WeavingOrdersPanel({
                         </select>
                         <input className="input" placeholder="Operator Name *" value={shiftForm.operator_name} onChange={(e) => setShiftForm({ ...shiftForm, operator_name: e.target.value })} required />
                         <input className="input" type="number" step="0.01" placeholder={`Produced (${detail.order.unit}) *`} value={shiftForm.produced_qty} onChange={(e) => setShiftForm({ ...shiftForm, produced_qty: e.target.value })} required />
+                        <input className="input" type="number" step="0.001" min="0" placeholder="Warp Consumed (opt.)" value={shiftForm.warp_consumed_qty} onChange={(e) => setShiftForm({ ...shiftForm, warp_consumed_qty: e.target.value })} />
+                        <input className="input" type="number" step="0.001" min="0" placeholder="Weft Consumed (opt.)" value={shiftForm.weft_consumed_qty} onChange={(e) => setShiftForm({ ...shiftForm, weft_consumed_qty: e.target.value })} />
                         <input className="input" type="number" step="0.001" min="0" placeholder="Waste Qty" value={shiftForm.waste_qty} onChange={(e) => setShiftForm({ ...shiftForm, waste_qty: e.target.value })} />
                         <input className="input" type="number" min="0" max="1440" placeholder="Downtime (mins)" value={shiftForm.downtime_minutes} onChange={(e) => setShiftForm({ ...shiftForm, downtime_minutes: e.target.value })} />
                         <input className="input" placeholder="Downtime Reason" value={shiftForm.downtime_reason} onChange={(e) => setShiftForm({ ...shiftForm, downtime_reason: e.target.value })} />

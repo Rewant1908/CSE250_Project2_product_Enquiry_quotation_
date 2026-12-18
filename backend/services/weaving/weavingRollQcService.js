@@ -52,15 +52,18 @@ export async function computeOrderCosting(conn, orgId, orderId) {
     let netWarpQty = 0;
     let netWeftQty = 0;
     let netOtherYarnQty = 0;
+    let adjustmentWastageNet = 0;
     let totalYarnCost = 0;
     const missingCostLots = new Set();
     const byLot = new Map();
 
     for (const m of yarnMovements) {
-        const sign = m.movement_type === 'issue' ? 1 : m.movement_type === 'return' ? -1 : 0;
-        if (sign === 0) continue;
+        if (!['issue', 'return', 'adjustment', 'wastage'].includes(m.movement_type)) continue;
 
-        const qtyDelta = sign * Number(m.quantity);
+        const qtyDelta = m.movement_type === 'issue' ? Number(m.quantity) : -Number(m.quantity);
+        if (m.movement_type === 'adjustment' || m.movement_type === 'wastage') {
+            adjustmentWastageNet += qtyDelta;
+        }
         if (Number(m.yarn_spec_id) === Number(order.warp_yarn_spec_id)) {
             netWarpQty += qtyDelta;
         } else if (Number(m.yarn_spec_id) === Number(order.weft_yarn_spec_id)) {
@@ -163,6 +166,7 @@ export async function computeOrderCosting(conn, orgId, orderId) {
             actual_warp_net: roundNum(netWarpQty, 3),
             actual_weft_net: roundNum(netWeftQty, 3),
             actual_other_net: roundNum(netOtherYarnQty, 3),
+            actual_adjustment_wastage_net: roundNum(adjustmentWastageNet, 3),
             actual_total_net: netTotalYarn,
             warp_variance: roundNum(netWarpQty - Number(order.planned_warp_qty), 3),
             weft_variance: roundNum(netWeftQty - Number(order.planned_weft_qty), 3),
@@ -209,12 +213,48 @@ async function syncRollToThan(conn, orgId, rollId) {
     const targetStatus = targetThanStatusForRoll(roll.inspection_status, policy.sell_uninspected_grey);
 
     if (roll.than_id) {
-        if (targetStatus) {
+        const [existingThan] = await conn.query(
+            `SELECT than_id, meter_length, remaining_stock, status
+             FROM thans WHERE than_id = ? AND organization_id = ? FOR UPDATE`,
+            [roll.than_id, orgId]
+        );
+        if (existingThan) {
+            const soldMeters = Math.max(
+                0,
+                roundNum(Number(existingThan.meter_length) - Number(existingThan.remaining_stock), 2)
+            );
+            const nextLength = roundNum(Number(roll.measured_length), 2);
+            if (nextLength + 1e-6 < soldMeters) {
+                throw new WeavingError(
+                    `Cannot adjust roll "${roll.roll_code}" length to ${nextLength}: ${soldMeters} already sold/deducted in warehouse stock`,
+                    409,
+                    'ROLL_ALREADY_PARTIALLY_SOLD'
+                );
+            }
+            const nextRemaining = roundNum(nextLength - soldMeters, 2);
+            let resolvedStatus = targetStatus || existingThan.status;
+            if (resolvedStatus === 'available' && nextRemaining <= 0) {
+                resolvedStatus = 'sold_out';
+            }
             await conn.query(
                 `UPDATE thans
-                 SET status = ?, warehouse_location = COALESCE(?, warehouse_location)
+                 SET status = ?,
+                     meter_length = ?,
+                     remaining_stock = ?,
+                     is_remnant = ?,
+                     cost_per_meter = COALESCE(?, cost_per_meter),
+                     warehouse_location = COALESCE(?, warehouse_location)
                  WHERE than_id = ? AND organization_id = ?`,
-                [targetStatus, roll.warehouse_location, roll.than_id, orgId]
+                [
+                    resolvedStatus,
+                    nextLength,
+                    nextRemaining,
+                    nextLength > 0 && nextLength < 3 ? 1 : 0,
+                    roll.unit_cost_snapshot,
+                    roll.warehouse_location,
+                    roll.than_id,
+                    orgId,
+                ]
             );
         }
         return roll.than_id;
@@ -469,6 +509,15 @@ export async function inspectGreyRoll(pool, orgId, rollId, payload, actor = {}) 
             [disposition, grade, measured_qty, rollId, orgId]
         );
 
+        const latestCosting = await computeOrderCosting(conn, orgId, roll.production_order_id);
+        if (latestCosting.totals.cost_per_output_unit !== null) {
+            await conn.query(
+                `UPDATE weaving_grey_rolls SET unit_cost_snapshot = ?
+                 WHERE roll_id = ? AND organization_id = ?`,
+                [latestCosting.totals.cost_per_output_unit, rollId, orgId]
+            );
+        }
+
         const [rejAgg] = await conn.query(
             `SELECT COALESCE(SUM(CASE WHEN inspection_status = 'rejected' THEN measured_length ELSE 0 END), 0) AS rej_qty
              FROM weaving_grey_rolls
@@ -688,6 +737,98 @@ export async function getOrderCostingSummary(pool, orgId, orderId) {
     const conn = await pool.getConnection();
     try {
         return await computeOrderCosting(conn, orgId, orderId);
+    } finally {
+        conn.release();
+    }
+}
+
+export async function getOrderReconciliation(pool, orgId, orderId) {
+    const conn = await pool.getConnection();
+    try {
+        const costing = await computeOrderCosting(conn, orgId, orderId);
+
+        const [yarnAgg] = await conn.query(
+            `SELECT
+                COALESCE(SUM(CASE WHEN movement_type='issue' THEN quantity ELSE 0 END), 0) AS gross_issued_qty,
+                COALESCE(SUM(CASE WHEN movement_type='return' THEN quantity ELSE 0 END), 0) AS returned_qty,
+                COALESCE(SUM(CASE WHEN movement_type IN ('adjustment','wastage') THEN -quantity ELSE 0 END), 0) AS adjustment_wastage_net_qty
+             FROM yarn_movements
+             WHERE organization_id = ? AND production_order_id = ?`,
+            [orgId, orderId]
+        );
+
+        const [shiftYarnAgg] = await conn.query(
+            `SELECT
+                COALESCE(SUM(warp_consumed_qty), 0) AS shift_reported_warp,
+                COALESCE(SUM(weft_consumed_qty), 0) AS shift_reported_weft,
+                COALESCE(SUM(waste_qty), 0) AS shift_reported_waste
+             FROM weaving_shift_entries
+             WHERE organization_id = ? AND production_order_id = ?`,
+            [orgId, orderId]
+        );
+
+        const [rollAgg] = await conn.query(
+            `SELECT
+                COUNT(*) AS total_rolls,
+                COALESCE(SUM(CASE WHEN wgr.inspection_status='uninspected' THEN wgr.measured_length ELSE 0 END), 0) AS uninspected_qty,
+                COALESCE(SUM(CASE WHEN wgr.inspection_status='accepted' THEN wgr.measured_length ELSE 0 END), 0) AS accepted_qty,
+                COALESCE(SUM(CASE WHEN wgr.inspection_status IN ('hold','rework') THEN wgr.measured_length ELSE 0 END), 0) AS hold_rework_qty,
+                COALESCE(SUM(CASE WHEN wgr.inspection_status='rejected' THEN wgr.measured_length ELSE 0 END), 0) AS rejected_qty,
+                COALESCE(SUM(COALESCE(t.remaining_stock, 0)), 0) AS warehouse_remaining_qty,
+                COALESCE(SUM(CASE WHEN t.than_id IS NOT NULL THEN GREATEST(0, t.meter_length - t.remaining_stock) ELSE 0 END), 0) AS warehouse_sold_or_deducted_qty
+             FROM weaving_grey_rolls wgr
+             LEFT JOIN thans t ON t.than_id = wgr.than_id AND t.organization_id = wgr.organization_id
+             WHERE wgr.organization_id = ? AND wgr.production_order_id = ?`,
+            [orgId, orderId]
+        );
+
+        const shiftProduced = costing.produced_qty;
+        const receivedRolls = costing.received_roll_qty;
+        const acceptedQty = roundNum(rollAgg?.accepted_qty || 0, 2);
+        const warehouseRem = roundNum(rollAgg?.warehouse_remaining_qty || 0, 2);
+        const warehouseDed = roundNum(rollAgg?.warehouse_sold_or_deducted_qty || 0, 2);
+
+        return {
+            production_order_id: costing.production_order_id,
+            order_number: costing.order_number,
+            unit: costing.unit,
+            yarn_reconciliation: {
+                planned_estimate_total: roundNum(costing.yarn.planned_warp_estimate + costing.yarn.planned_weft_estimate, 3),
+                store_gross_issued: roundNum(yarnAgg?.gross_issued_qty || 0, 3),
+                store_returned: roundNum(yarnAgg?.returned_qty || 0, 3),
+                store_adjustment_wastage_net: roundNum(yarnAgg?.adjustment_wastage_net_qty || 0, 3),
+                store_net_consumed: costing.yarn.actual_total_net,
+                shift_reported_yarn_total: roundNum(
+                    Number(shiftYarnAgg?.shift_reported_warp || 0) + Number(shiftYarnAgg?.shift_reported_weft || 0),
+                    3
+                ),
+                shift_reported_waste: roundNum(shiftYarnAgg?.shift_reported_waste || 0, 3),
+                store_vs_shift_diff: roundNum(
+                    costing.yarn.actual_total_net -
+                    (Number(shiftYarnAgg?.shift_reported_warp || 0) + Number(shiftYarnAgg?.shift_reported_weft || 0)),
+                    3
+                ),
+            },
+            output_reconciliation: {
+                planned_qty: costing.planned_qty,
+                shift_reported_produced: shiftProduced,
+                grey_rolls_received: receivedRolls,
+                shift_vs_received_delta: roundNum(receivedRolls - shiftProduced, 2),
+                qc_breakdown: {
+                    total_rolls: Number(rollAgg?.total_rolls || 0),
+                    uninspected_qty: roundNum(rollAgg?.uninspected_qty || 0, 2),
+                    accepted_qty: acceptedQty,
+                    hold_rework_qty: roundNum(rollAgg?.hold_rework_qty || 0, 2),
+                    rejected_qty: roundNum(rollAgg?.rejected_qty || 0, 2),
+                },
+                warehouse_thans: {
+                    remaining_qty: warehouseRem,
+                    sold_or_deducted_qty: warehouseDed,
+                    synced_total_qty: roundNum(warehouseRem + warehouseDed, 2),
+                },
+            },
+            costing_totals: costing.totals,
+        };
     } finally {
         conn.release();
     }

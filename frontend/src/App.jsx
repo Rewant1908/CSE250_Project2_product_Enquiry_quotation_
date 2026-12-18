@@ -88,7 +88,7 @@ function App() {
     const handleLogin = (u) => {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(u))
         setUser(u)
-        setActiveTab(0)
+        setActiveTab(u?.role === 'staff' ? 10 : 0)
     }
 
     const handleLogout = () => {
@@ -119,7 +119,7 @@ function App() {
             }
             localStorage.setItem(STORAGE_KEY, JSON.stringify(nextUser))
             setUser(nextUser)
-            setActiveTab(0)
+            setActiveTab(d?.role === 'staff' ? 10 : 0)
         } catch (err) {
             console.error('Switch org failed:', err)
         }
@@ -145,6 +145,17 @@ function App() {
     if (!user) return <LoginPage onLogin={handleLogin} />
 
     const isAdmin = user.role === 'admin' || user.role === 'owner'
+    const isStaff = user.role === 'staff'
+    const isInternal = isAdmin || isStaff
+    const visibleTabs = isAdmin
+        ? ADMIN_TABS.map((label, idx) => ({ label, idx }))
+        : [
+            { label: ADMIN_TABS[10], idx: 10 },
+            { label: ADMIN_TABS[7], idx: 7 },
+        ]
+    const resolvedTab = isAdmin
+        ? activeTab
+        : (activeTab === 7 || activeTab === 10 ? activeTab : 10)
 
     const sessionBanner = sessionExpired && (
         <div style={{
@@ -165,8 +176,8 @@ function App() {
     const brandName = user.org_name || 'KT Impex'
     const brandInitials = brandName.split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || 'KT'
 
-    // ── Admin layout ─────────────────────────────────────────────────────────
-    if (isAdmin) return (
+    // ── Internal Operations / Admin / Weaving Staff layout ─────────────────
+    if (isInternal) return (
         <div className="app">
             {sessionBanner}
             <header className="navbar">
@@ -178,7 +189,7 @@ function App() {
                     )}
                     <span className="brand-copy">
                         <span className="brand-name">{brandName}</span>
-                        <span className="brand-sub">Textile Wholesale ERP · {String(user.plan || 'starter').toUpperCase()}</span>
+                        <span className="brand-sub">Textile Wholesale &amp; Weaving ERP · {String(user.plan || 'starter').toUpperCase()}</span>
                     </span>
                 </div>
                 <div className="userbar" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -188,42 +199,44 @@ function App() {
                             {orgs.map(o => <option key={o.organization_id} value={o.organization_id}>{o.name} ({o.org_role})</option>)}
                         </select>
                     )}
-                    <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '5px 10px' }}
-                        onClick={() => setWorkspaceOpen(true)}>
-                        ⚙ Workspace
-                    </button>
-                    <span className="user-pill">{user.role === 'owner' ? 'Owner' : 'Admin'}: {user.username}</span>
+                    {isAdmin && (
+                        <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '5px 10px' }}
+                            onClick={() => setWorkspaceOpen(true)}>
+                            ⚙ Workspace
+                        </button>
+                    )}
+                    <span className="user-pill">{user.role === 'owner' ? 'Owner' : user.role === 'staff' ? 'Staff' : 'Admin'}: {user.username}</span>
                     <button className="btn btn-logout" onClick={handleLogout}>Logout</button>
                 </div>
             </header>
             <nav className="tabs">
-                {ADMIN_TABS.map((tab, i) => (
-                    <button key={i}
-                        className={`tab-btn ${activeTab === i ? 'active' : ''}`}
-                        onClick={() => setActiveTab(i)}>
-                        {tab}
+                {visibleTabs.map(({ label, idx }) => (
+                    <button key={idx}
+                        className={`tab-btn ${resolvedTab === idx ? 'active' : ''}`}
+                        onClick={() => setActiveTab(idx)}>
+                        {label}
                     </button>
                 ))}
             </nav>
             <main className="content">
-                <TabErrorBoundary tabKey={activeTab}>
-                    {activeTab === 0  && <OperationsDashboard   user={user} />}
-                    {activeTab === 1  && <DeadStockAnalytics    user={user} />}
-                    {activeTab === 2  && <AnalyticsDashboard    user={user} />}
-                    {activeTab === 3  && <SaleRecorder          user={user} />}
-                    {activeTab === 4  && <RetailerManager       user={user} />}
-                    {activeTab === 5  && <SupplierManager       user={user} />}
-                    {activeTab === 6  && <BaleManager           user={user} />}
-                    {activeTab === 7  && <QuotationHistory      user={user} />}
-                    {activeTab === 8  && <AdminProductManager   user={user} />}
-                    {activeTab === 9  && <AgentChat             user={user} />}
-                    {activeTab === 10 && <WeavingDashboard      user={user} />}
+                <TabErrorBoundary tabKey={resolvedTab}>
+                    {isAdmin && resolvedTab === 0  && <OperationsDashboard   user={user} />}
+                    {isAdmin && resolvedTab === 1  && <DeadStockAnalytics    user={user} />}
+                    {isAdmin && resolvedTab === 2  && <AnalyticsDashboard    user={user} />}
+                    {isAdmin && resolvedTab === 3  && <SaleRecorder          user={user} />}
+                    {isAdmin && resolvedTab === 4  && <RetailerManager       user={user} />}
+                    {isAdmin && resolvedTab === 5  && <SupplierManager       user={user} />}
+                    {isAdmin && resolvedTab === 6  && <BaleManager           user={user} />}
+                    {resolvedTab === 7             && <QuotationHistory      user={user} />}
+                    {isAdmin && resolvedTab === 8  && <AdminProductManager   user={user} />}
+                    {isAdmin && resolvedTab === 9  && <AgentChat             user={user} />}
+                    {resolvedTab === 10            && <WeavingDashboard      user={user} />}
                 </TabErrorBoundary>
             </main>
             <footer className="admin-footer">
                 <p>{brandName} | Textile ERP Wholesale &amp; Factory Sourcing Portal</p>
             </footer>
-            {workspaceOpen && (
+            {isAdmin && workspaceOpen && (
                 <SaasWorkspaceModal
                     user={user}
                     onClose={() => setWorkspaceOpen(false)}

@@ -627,6 +627,26 @@ tr:hover td { background: #fff8ee; }
     color: var(--muted);
 }
 
+.admin-footer {
+    width: 100%;
+    max-width: 1240px;
+    margin: 24px auto 0;
+    padding: 0 28px 20px;
+}
+.admin-footer-inner {
+    border-top: 1px solid var(--line);
+    padding: 18px 0;
+    text-align: center;
+}
+.admin-footer-text {
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.03em;
+    line-height: 1.5;
+    color: var(--muted);
+    overflow-wrap: break-word;
+}
+
 /* Responsive */
 @media (max-width: 900px) {
     .public-hero            { grid-template-columns: 1fr; min-height: unset; }
@@ -644,6 +664,8 @@ tr:hover td { background: #fff8ee; }
 @media (max-width: 600px) {
     .navbar, .tabs          { padding-left: 16px; padding-right: 16px; }
     .content                { padding: 16px; }
+    .admin-footer           { margin-top: 16px; padding: 0 16px 16px; }
+    .admin-footer-inner     { padding: 14px 0; }
     .card                   { padding: 16px; }
     .hero-section           { padding: 24px; grid-template-columns: 1fr; }
     .fabric-grid            { grid-template-columns: 1fr; }

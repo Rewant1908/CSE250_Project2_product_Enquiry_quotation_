@@ -234,7 +234,9 @@ function App() {
                 </TabErrorBoundary>
             </main>
             <footer className="admin-footer">
-                <p>{brandName} | Textile ERP Wholesale &amp; Factory Sourcing Portal</p>
+                <div className="admin-footer-inner">
+                    <p className="admin-footer-text">{brandName} | Textile ERP Wholesale &amp; Factory Sourcing Portal</p>
+                </div>
             </footer>
             {isAdmin && workspaceOpen && (
                 <SaasWorkspaceModal
@@ -282,7 +284,7 @@ function App() {
                     {activeTab === 7 && <DealerDispatches    user={user} />}
                 </TabErrorBoundary>
             </main>
-            <Footer />
+            <Footer brandName={brandName} />
         </div>
     )
 }

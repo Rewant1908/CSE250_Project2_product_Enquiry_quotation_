@@ -47,6 +47,8 @@
     linear-gradient(135deg, rgba(143,29,29,0.08), transparent 34%),
     #fbf6ed;
   min-height: 100vh;
+  display: flex;
+  flex-direction: column;
   font-family: 'Inter', sans-serif;
   color: var(--kt-text);
   overflow-x: hidden;
@@ -189,14 +191,26 @@
   margin: 0 auto;
 }
 
-/* ── Footer — matches .footer ───────────────────────────────────────────── */
+/* ── Footer — aligned with .kt-content card container ─────────────────── */
 .kt-footer {
-  padding: 20px 32px;
-  background: rgba(255,253,248,0.86);
+  width: 100%;
+  max-width: 1280px;
+  margin: 24px auto 0;
+  padding: 0 30px 20px;
+}
+.kt-footer-inner {
   border-top: 1px solid var(--kt-border);
+  padding: 18px 0;
   text-align: center;
+}
+.kt-footer-text {
+  margin: 0;
   font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  line-height: 1.5;
   color: var(--kt-text-muted);
+  overflow-wrap: break-word;
 }
 
 /* ── Card — matches .card ───────────────────────────────────────────────── */
@@ -720,6 +734,8 @@
 
 @media (max-width: 640px) {
   .kt-content  { padding: 16px; }
+  .kt-footer   { margin-top: 16px; padding: 0 16px 16px; }
+  .kt-footer-inner { padding: 14px 0; }
   .kt-card     { padding: 16px; }
   .kt-header   { padding: 10px 16px; min-height: 60px; }
   .kt-tabs     { padding: 8px 16px; }

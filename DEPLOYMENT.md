@@ -140,10 +140,17 @@ Configure Railway service **Healthcheck Path**: `/ready`
 
 ---
 
-## 6. WhatsApp Cloud API Webhooks
+## 6. WhatsApp Cloud API Webhooks (Multi-Tenant)
 
 1. In Meta App Dashboard, set Webhook Callback URL:
    `https://your-backend.up.railway.app/api/whatsapp/webhook`
-2. Set Verify Token matching `WHATSAPP_VERIFY_TOKEN`.
-3. Set `WHATSAPP_APP_SECRET`, `WHATSAPP_ACCESS_TOKEN`, and `WHATSAPP_PHONE_NUMBER_ID` in Railway.
-4. Inbound messages are deduplicated using Redis and queued via BullMQ.
+2. Configure global fallback env vars (`WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`), or configure per-organization WhatsApp credentials inside **⚙ Workspace → Branding & Tax** (`organizations.whatsapp_phone_number_id`, `whatsapp_verify_token`, `whatsapp_token_enc`).
+3. Inbound messages are verified, routed by `metadata.phone_number_id` into the owning tenant context, deduplicated using Redis, and queued via BullMQ.
+
+---
+
+## 7. Automated DB Backups, Audit Trail & Load Testing
+
+- **Automated Backups**: Schedule `npm run backup` daily via cron or Railway cron job (`scripts/backup-db.mjs` writes gzipped dumps into `backups/` and prunes files older than `BACKUP_RETENTION_DAYS=14`).
+- **Tenant Data Export & Audit Logs**: Org owners/admins can inspect `audit_logs` and export full tenant JSON datasets from **⚙ Workspace → 🧾 Audit & Export** (`GET /api/saas/export`).
+- **Load Testing**: Run `k6 run -e BASE_URL=https://your-api -e AUTH_TOKEN=<jwt> tests/load/k6-erp-smoke.js`.

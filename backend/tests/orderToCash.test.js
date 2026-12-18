@@ -11,6 +11,7 @@ import config from '../config.js'
 describe('Admin ERP Order-to-Cash (Orders, Dispatches, Invoices, Payments)', () => {
     let server
     let baseUrl
+    let org1TaxRate = 18
     let org2Id
     let user1Id
     let user2Id
@@ -37,6 +38,11 @@ describe('Admin ERP Order-to-Cash (Orders, Dispatches, Invoices, Payments)', () 
                 resolve()
             })
         })
+
+        const [org1] = await pool.query(`SELECT tax_rate FROM organizations WHERE organization_id = 1 LIMIT 1`)
+        if (org1?.tax_rate !== undefined && org1?.tax_rate !== null) {
+            org1TaxRate = Number(org1.tax_rate)
+        }
 
         const orgRes = await pool.query(
             `INSERT INTO organizations (name, slug, currency, tax_rate, is_active)
@@ -203,15 +209,16 @@ describe('Admin ERP Order-to-Cash (Orders, Dispatches, Invoices, Payments)', () 
         const invBody = await invRes.json()
         quoteInvoiceId = invBody.invoice.invoice_id
         assert.ok(invBody.invoice.invoice_number.startsWith('KTI-'))
+        const expectedQuoteTotal = Math.round(2000 * (1 + org1TaxRate / 100) * 100) / 100
         assert.equal(Number(invBody.invoice.subtotal_amount), 2000)
-        assert.equal(Number(invBody.invoice.total_amount), 2360) // 2000 + 18% org tax
+        assert.equal(Number(invBody.invoice.total_amount), expectedQuoteTotal)
 
         const ledgerRes = await fetch(`${baseUrl}/api/retailers/${retailerId}/ledger`, {
             headers: { Authorization: `Bearer ${tokenOrg1}` }
         })
         assert.equal(ledgerRes.status, 200)
         const ledger = await ledgerRes.json()
-        assert.equal(Number(ledger.summary.outstanding_balance), 2360)
+        assert.equal(Number(ledger.summary.outstanding_balance), expectedQuoteTotal)
         assert.equal(ledger.invoices.length, 1)
     })
 
@@ -270,8 +277,11 @@ describe('Admin ERP Order-to-Cash (Orders, Dispatches, Invoices, Payments)', () 
         })
         assert.equal(payRes.status, 201)
         const payBody = await payRes.json()
+        const expectedQuoteTotal = Math.round(2000 * (1 + org1TaxRate / 100) * 100) / 100
+        const expectedSaleTotal = Math.round(3000 * (1 + org1TaxRate / 100) * 100) / 100
+        const expectedAfterFifo = Math.round((expectedQuoteTotal + expectedSaleTotal - 3000) * 100) / 100
         assert.equal(payBody.allocations.length, 2)
-        assert.equal(Number(payBody.outstanding_balance), 2900)
+        assert.equal(Number(payBody.outstanding_balance), expectedAfterFifo)
     })
 
     it('isolates orders, invoices, and retailer ledgers across tenants (returns 404)', async () => {

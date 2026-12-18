@@ -125,8 +125,8 @@ async function getDealerNotificationTarget(conn, userId) {
         const [dealer] = await conn.query(
             `SELECT
                 u.user_id,
-                COALESCE(u.full_name, u.username, r.shop_name, 'Dealer') AS dealer_name,
-                COALESCE(u.whatsapp_phone, u.contact_phone, r.phone_number) AS dealer_phone
+                COALESCE(u.username, r.shop_name, 'Dealer') AS dealer_name,
+                r.phone AS dealer_phone
              FROM users u
              LEFT JOIN retailers r
                     ON r.assigned_user_id = u.user_id

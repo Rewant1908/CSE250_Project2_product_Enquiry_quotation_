@@ -24,6 +24,7 @@ import { buildDealerTools } from '../agents/tools/dealerTools.js'
 import { get as cacheGet, set as cacheSet } from '../cache.js'
 import logger           from '../logger.js'
 import { getOrgId }     from '../tenantContext.js'
+import pool             from '../db.js'
 
 // ── Constants ────────────────────────────────────────────────────────────────
 const META_API_VERSION = 'v25.0'
@@ -291,14 +292,30 @@ export function formatReply(results, intent) {
 }
 
 // ── Meta Graph API — send text message ───────────────────────────────────────
+async function resolveWhatsAppCreds(explicitOrgId) {
+    const orgId = explicitOrgId || getOrgId(1)
+    let phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID
+    let accessToken   = process.env.WHATSAPP_ACCESS_TOKEN
+    try {
+        const [org] = await pool.query(
+            `SELECT whatsapp_phone_number_id, whatsapp_token_enc FROM organizations WHERE organization_id = ? LIMIT 1`,
+            [orgId]
+        )
+        if (org?.whatsapp_phone_number_id) phoneNumberId = org.whatsapp_phone_number_id
+        if (org?.whatsapp_token_enc)       accessToken   = org.whatsapp_token_enc
+    } catch {
+        // Fallback cleanly to env creds if DB lookup fails
+    }
+    return { phoneNumberId, accessToken }
+}
+
 /**
  * sendWhatsAppMessage(to, text)
- * Sends a plain text message via Meta Cloud API.
+ * Sends a plain text message via Meta Cloud API (tenant creds first, env fallback).
  * to: any phone format — country code is auto-prepended if missing.
  */
-export async function sendWhatsAppMessage(to, text) {
-    const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID
-    const accessToken   = process.env.WHATSAPP_ACCESS_TOKEN
+export async function sendWhatsAppMessage(to, text, explicitOrgId = null) {
+    const { phoneNumberId, accessToken } = await resolveWhatsAppCreds(explicitOrgId)
     if (!phoneNumberId || !accessToken) {
         throw new Error('WHATSAPP_PHONE_NUMBER_ID and WHATSAPP_ACCESS_TOKEN must be set')
     }
@@ -337,9 +354,8 @@ export async function sendWhatsAppMessage(to, text) {
  *
  * to: any phone format — country code is auto-prepended if missing.
  */
-export async function sendQuotationNotification(to, template = {}) {
-    const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID
-    const accessToken   = process.env.WHATSAPP_ACCESS_TOKEN
+export async function sendQuotationNotification(to, template = {}, explicitOrgId = null) {
+    const { phoneNumberId, accessToken } = await resolveWhatsAppCreds(explicitOrgId)
     if (!phoneNumberId || !accessToken) {
         throw new Error('WHATSAPP_PHONE_NUMBER_ID and WHATSAPP_ACCESS_TOKEN must be set')
     }
@@ -388,8 +404,8 @@ export async function sendQuotationNotification(to, template = {}) {
  * fetchMetaMediaUrl(mediaId)
  * Resolves a media_id to a signed download URL (valid ~5 minutes).
  */
-export async function fetchMetaMediaUrl(mediaId) {
-    const accessToken = process.env.WHATSAPP_ACCESS_TOKEN
+export async function fetchMetaMediaUrl(mediaId, explicitOrgId = null) {
+    const { accessToken } = await resolveWhatsAppCreds(explicitOrgId)
     if (!accessToken) throw new Error('WHATSAPP_ACCESS_TOKEN must be set')
 
     const res = await fetch(`${META_API_BASE}/${mediaId}`, {

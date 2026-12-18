@@ -145,16 +145,18 @@ describe('Milestone 4 (Audit Trail, Data Export, Tenant Rate Limit & WhatsApp Ro
             const inst = mini.listen(0, () => resolve(inst))
         })
         const miniUrl = `http://127.0.0.1:${s.address().port}`
+        const tA = String(900000 + Math.floor(Math.random() * 90000))
+        const tB = String(Number(tA) + 1)
         try {
-            const r1 = await fetch(`${miniUrl}/ping`, { headers: { 'x-test-org': '101' } })
-            const r2 = await fetch(`${miniUrl}/ping`, { headers: { 'x-test-org': '101' } })
-            const r3 = await fetch(`${miniUrl}/ping`, { headers: { 'x-test-org': '101' } })
+            const r1 = await fetch(`${miniUrl}/ping`, { headers: { 'x-test-org': tA } })
+            const r2 = await fetch(`${miniUrl}/ping`, { headers: { 'x-test-org': tA } })
+            const r3 = await fetch(`${miniUrl}/ping`, { headers: { 'x-test-org': tA } })
             assert.equal(r1.status, 200)
             assert.equal(r2.status, 200)
             assert.equal(r3.status, 429)
 
-            // Different tenant org=102 is unaffected
-            const otherOrg = await fetch(`${miniUrl}/ping`, { headers: { 'x-test-org': '102' } })
+            // Different tenant org is unaffected
+            const otherOrg = await fetch(`${miniUrl}/ping`, { headers: { 'x-test-org': tB } })
             assert.equal(otherOrg.status, 200)
         } finally {
             await new Promise((resolve) => s.close(resolve))

@@ -58,30 +58,31 @@ MariaDB (19 tables + triggers, composite (organization_id, ...) unique keys)
 | **AI Agents** | `@google/generative-ai` (Gemini) & `openai` SDK (OpenAI / Groq compatible), SSE streaming, DB + Redis `agent_memories` |
 | **Frontend** | React 19, Vite 8, Axios, CSS (`theme.css` + `App.css`) |
 | **Messaging** | Meta WhatsApp Cloud API (`/webhooks/whatsapp`, `/api/whatsapp`) |
-| **Testing & CI** | Node built-in test runner (`node --test`), 18 suites / 83 tests, GitHub Actions CI (`.github/workflows/ci.yml`) |
+| **Testing & CI** | Node built-in test runner (`node --test`), 26 suites / 117 tests, k6 load smoke script, GitHub Actions CI (`.github/workflows/ci.yml`) |
 
 ---
 
 ## 4. Role-Based Portals
 
 ### Admin / Owner Portal (`role: 'owner' | 'admin'`)
-1. **Operations** (`OperationsDashboard`) — Inventory KPIs, stock cost vs. retail value, unrealized margin, category movement, retailer/supplier signals, live than search.
-2. **Dead Stock** (`DeadStockAnalytics`) — 60+ day idle capital analysis, configurable dead-stock threshold, warehouse clearance visibility.
-3. **Analytics** (`AnalyticsDashboard`) — Monthly P&L, payment aging, margin per supplier & retailer, best/worst performing bales, dead stock by location.
-4. **Record Sale** (`SaleRecorder`) — Direct sale against a than with live stock validation, discount handling, margin calculation, and retailer balance update.
-5. **Retailers** (`RetailerManager`) — Retailer profiles, payment patterns, preferred categories/segments, outstanding balances, and WhatsApp mapping.
-6. **Suppliers** (`SupplierManager`) — Supplier & factory intelligence (`quality_rating`, `delay_frequency`, `trend_alignment`, return issues, soft-delete).
-7. **Bale Intake** (`BaleManager`) — Register incoming factory bales and split them atomically into multiple thans with `cost_per_meter`, `selling_price`, `gsm`, and rack location.
-8. **Quotation Requests** (`QuotationHistory`) — Review all dealer quotations, inspect line items/GST, accept (auto-deducting stock) or decline with reason.
-9. **Manage Products** (`AdminProductManager`) — Master textile catalogue CRUD across categories (`Suiting`, `Shirting`, `Dress Material`, `Furnishing`, `Denim`, `Knitwear`, `Cotton`, `Synthetic`, `Printed`).
-10. **AI Agents** (`AgentChat`) — SSE-streaming Coordinator Boss Agent & domain specialists executing real read and write operations.
+1. **Operations** (`OperationsDashboard`) — Inventory KPIs, stock cost vs. retail value, unrealized margin, category movement, retailer/supplier signals, live than search, rack-to-rack transfers, shrinkage/damage adjustments, remnant filtering, and Cut-Piece Lot Bundling.
+2. **Dead Stock** (`DeadStockAnalytics`) — 60+ day idle capital analysis, configurable dead-stock threshold, one-click clearance liquidation markdowns.
+3. **Analytics** (`AnalyticsDashboard`) — Monthly P&L, payment aging, GST/VAT Tax Register (sales/purchases/debit notes/HSN), Festival Demand Forecast, margin per supplier & retailer, best/worst performing bales.
+4. **Record Sale** (`SaleRecorder`) — Direct sale against a than with live stock validation, credit-limit guard/override, instant Tax Invoice generation, and margin calculation.
+5. **Retailers** (`RetailerManager`) — Retailer profiles, credit limits/days, GST/VAT registration, full party ledger, and Auto-FIFO lump-sum payment collection.
+6. **Suppliers** (`SupplierManager`) — Supplier & factory intelligence, Mill Purchase Orders (POs) with short-supply tracking, and Supplier Payables Ledger + mill payments.
+7. **Bale Intake** (`BaleManager`) — Register incoming factory bales linked to POs, break down into thans (`shade_lot`, `width_inches`, `shrinkage_pct`, `finish_type`, remnant auto-flag), and process Mill Bale Returns with Debit Notes.
+8. **Quotation Requests** (`QuotationHistory`) — Review dealer quotations, accept/decline, manage partial/full dispatches (Transporter, Bilty/LR, Vehicle, Bales), Tax Invoices, and Sales Return Credit Notes.
+9. **Manage Products** (`AdminProductManager`) — Master textile catalogue CRUD with `hsn_code`, `min_order_qty` (MOQ), `bale_price`, and `cut_price` tiers.
+10. **AI Agents** (`AgentChat`) — SSE-streaming Coordinator Boss Agent & domain specialists executing full Textile ERP read/write actions.
+11. **SaaS Workspace Modal** (`SaasWorkspaceModal`) — White-label org branding, currency & VAT/GST rate, custom invoice prefix, team invites & role management, monthly AI quota metering, WhatsApp tenant config, audit log viewer, full JSON data export, and Super-Admin console.
 
 ### Dealer Portal (`role: 'staff' | 'dealer' | 'user'`)
-1. **Dashboard** (`DealerDashboard`) — Personal KPIs, revenue/conversion summary, quick cockpit access, and dealer AI assistant.
+1. **Dashboard** (`DealerDashboard`) — Personal KPIs, Credit Exposure card, quick cockpit access, and dealer AI assistant.
 2. **Register Dealer / Customer** (`CustomerForm`) — Customer onboarding with validation.
-3. **Create Quotation** (`QuotationForm`) — Multi-item fabric quotation builder with live price & GST breakdown.
-4. **My Quotations** (`QuotationHistory`) — Dealer-scoped quotation tracking and download/review.
-5. **Receivables Ageing**, **Pending Orders**, **Ageing Stock**, **Dispatch Status** — Real-time dealer cockpit powered by `/api/dealers/cockpit/*`.
+3. **Create Quotation** (`QuotationForm`) — Specific roll (`than_id`) selector, automatic tiered pricing (`Cut-Piece <10m`, `Than Rate`, `Bale 50m+`, `Clearance`), MOQ/stock & credit checks, and dynamic org tax preview.
+4. **My Quotations** (`QuotationHistory`) — Dealer-scoped quotation, fulfillment, roll specs (`shade_lot`, `width_inches`), and read-only Tax Invoice preview.
+5. **Receivables Ageing**, **Pending Orders**, **Ageing Stock**, **Dispatch Status** — Real-time dealer cockpit with unpaid invoice ageing, Tax Invoice preview, one-click `⚡ Quote Roll`, and Bilty/LR dispatch tracking.
 
 ---
 
@@ -99,6 +100,12 @@ Managed via `backend/migrations/runner.js`:
 - `001_baseline.sql` — Core tables (`users`, `suppliers`, `customers`, `retailers`, `products`, `bales`, `thans`, `quotations`, `quotation_items`, `transactions`, `inventory_movements`, `orders`, `dispatches`, `invoices`, `payments`, `app_settings`, `password_resets`, `retailer_embeddings`) and triggers (`trg_transaction_margin_before_insert`, `trg_update_movement_speed_after_stock_out`, `trg_quotation_accepted_stock_deduct`).
 - `002_agent_memories.sql` & `003_import_memory_files.js` — Stateless database persistence for AI agent memories.
 - `004_multitenancy.js` — `organizations` and `organization_members` tables, `organization_id` across all business tables, composite tenant-scoped unique indexes, and tenant-aware triggers.
+- `005_erp_order_to_cash.js` — Order-to-Cash tables/columns (`orders`, `dispatches`, `invoices`, `payments`, retailer `credit_limit`, `credit_days`, `gst_vat_number`).
+- `006_erp_textile_rolls.js` — Product tiers (`hsn_code`, `min_order_qty`, `bale_price`, `cut_price`) and roll specs (`shade_lot`, `width_inches`, `shrinkage_pct`, `finish_type`, `is_remnant`).
+- `007_erp_procurement_analytics.js` — `purchase_orders`, bale short-supply & mill return debit notes, clearance markdown flags.
+- `008_erp_batch4_returns_bundles_payables.js` — `credit_notes`, partial dispatch legs, `cut_piece_bundles`, and `supplier_payments`.
+- `009_saas_layer.js` — Org plans, `invoice_prefix`, branding (`logo_url`), monthly AI quota metering, and `organization_invitations`.
+- `010_scale_audit_whatsapp.js` — `audit_logs` table and per-tenant WhatsApp Cloud API credentials on `organizations`.
 
 ---
 
@@ -106,17 +113,17 @@ Managed via `backend/migrations/runner.js`:
 
 | Domain | Endpoints |
 |---|---|
-| **Auth** | `POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/forgot-password`, `POST /api/auth/reset-password` |
+| **Auth & SaaS Onboarding** | `POST /api/auth/register-org`, `POST /api/auth/accept-invite`, `POST /api/auth/switch-org`, `POST /api/auth/login`, `POST /api/auth/signup` |
+| **SaaS Workspace** | `GET/PUT /api/saas/organization`, `GET/POST/PATCH/DELETE /api/saas/members` & `invitations`, `GET /api/saas/my-orgs`, `GET /api/saas/audit-logs`, `GET /api/saas/export`, `/api/saas/super/organizations` |
 | **Products** | `GET/POST /api/products`, `GET/PUT/DELETE /api/products/:id` |
-| **Suppliers** | `GET /api/suppliers`, `GET /api/suppliers/full`, `POST /api/suppliers`, `PUT/DELETE /api/suppliers/:id` |
-| **Bales & Thans** | `GET/POST /api/bales`, `GET /api/bales/:id`, `GET/POST /api/bales/:id/thans`, `GET /api/thans`, `POST /api/thans/:id/image` |
-| **Operations & Search** | `GET /api/operations/dashboard`, `GET /api/inventory/search`, `POST /api/admin/recalculate-speeds` |
-| **Sales & Retailers** | `GET/POST /api/transactions`, `GET/POST /api/retailers`, `PUT /api/retailers/:id` |
+| **Suppliers & POs** | `GET/POST/PUT/DELETE /api/suppliers`, `GET/POST/PATCH /api/suppliers/purchase-orders`, `GET /api/suppliers/:id/ledger`, `POST /api/suppliers/:id/payments` |
+| **Bales & Thans** | `GET/POST /api/bales`, `POST /api/bales/:id/thans`, `POST /api/bales/:id/return`, `POST /api/operations/thans/:id/transfer`, `adjust`, `clearance`, `GET/POST /api/operations/bundles` |
+| **Orders, Dispatches & Invoices** | `GET /api/orders`, `PATCH /api/orders/:id/status`, `POST /api/orders/:id/dispatch`, `GET/POST /api/invoices`, `POST /api/invoices/:id/payments`, `GET/POST /api/invoices/credit-notes` |
+| **Sales & Retailers** | `GET/POST /api/transactions`, `GET/POST/PUT /api/retailers`, `GET /api/retailers/:id/ledger`, `POST /api/retailers/:id/payments` |
 | **Quotations** | `GET/POST /api/quotations`, `GET /api/quotations/:id`, `PATCH /api/quotations/:id/status` |
-| **Dealer Cockpit** | `GET /api/dealers/cockpit/summary`, `receivables`, `pending-orders`, `ageing-stock`, `dispatches` |
-| **Analytics & Settings** | `GET /api/analytics/*`, `GET/PUT /api/admin/settings` |
-| **AI Agents** | `POST /api/agents/chat` (SSE), `POST /api/agents/user-chat` (SSE), `POST /api/agents/query`, `POST /api/agents/procurement`, `GET/PUT/POST /api/agents/memory/*` |
-| **WhatsApp & Health** | `GET/POST /webhooks/whatsapp`, `GET /health`, `GET /ready` |
+| **Dealer Cockpit** | `GET /api/dealers/cockpit/kpis`, `receivables`, `pending-orders`, `ageing-stock`, `dispatches`, `invoices/:invoiceId` |
+| **Analytics & Settings** | `GET /api/analytics/*` (`tax-register`, `festival-forecast`, margins), `GET/PUT /api/admin/settings` |
+| **AI Agents & WhatsApp** | `POST /api/agents/chat` (SSE), `POST /api/agents/user-chat` (SSE), `GET/POST /api/whatsapp/webhook`, `GET /health`, `GET /ready` |
 
 ---
 
@@ -156,8 +163,9 @@ npm run worker
 cd frontend && npm run dev
 ```
 
-### 5. Run Automated Tests
+### 5. Run Automated Tests, Backups & Load Smoke Tests
 ```bash
-npm test
+npm test                                  # Runs 26 suites (117 tests)
+npm run backup                            # Compressed MariaDB backup to backups/
+k6 run tests/load/k6-erp-smoke.js         # Load test smoke verification
 ```
-Runs 18 test suites (83 tests) covering configuration validation, health/readiness endpoints, SQL migration parsing, cross-tenant API/IDOR/AI-tool/memory isolation, WhatsApp intent routing, session isolation, and procurement fork verdicts.

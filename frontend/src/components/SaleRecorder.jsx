@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import API from '../api'
+import TaxInvoiceModal from './TaxInvoiceModal'
 
 const money = v => `NPR ${Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 
 const emptyForm = {
     than_id: '', retailer_id: '', quantity: '',
     price: '', discount: '0', payment_status: 'paid',
+    payment_method: 'cash', initial_paid: '', reference_number: '',
+    generate_invoice: true,
     sale_date: new Date().toISOString().slice(0, 10), notes: ''
 }
 
@@ -22,6 +25,8 @@ export default function SaleRecorder({ user }) {
     const [search, setSearch]             = useState('')
     const [showDropdown, setShowDropdown] = useState(false)
     const [fetchError, setFetchError]     = useState('')
+    const [creditWarning, setCreditWarning] = useState(null)
+    const [activeInvoiceId, setActiveInvoiceId] = useState(null)
     const wrapRef = useRef(null)
 
     const authHeader = useCallback(
@@ -95,8 +100,9 @@ export default function SaleRecorder({ user }) {
     })
 
     const handleChange = e => {
-        const { name, value } = e.target
-        setForm(f => ({ ...f, [name]: value }))
+        const { name, value, type, checked } = e.target
+        setCreditWarning(null)
+        setForm(f => ({ ...f, [name]: type === 'checkbox' ? checked : value }))
     }
 
     const previewMargin = () => {
@@ -104,8 +110,8 @@ export default function SaleRecorder({ user }) {
         return (Number(form.price) - Number(selectedThan.cost_per_meter)) * Number(form.quantity) - Number(form.discount || 0)
     }
 
-    const handleSubmit = async e => {
-        e.preventDefault(); setError(''); setSuccess('')
+    const submitSale = async (allowOverride = false) => {
+        setError(''); setSuccess(''); setCreditWarning(null)
         if (!form.than_id) return setError('Select a Than from the dropdown')
         if (!form.quantity || Number(form.quantity) <= 0) return setError('Quantity must be > 0')
         if (!form.price || Number(form.price) <= 0) return setError('Price must be > 0')
@@ -113,12 +119,27 @@ export default function SaleRecorder({ user }) {
             return setError(`Only ${selectedThan.remaining_stock}m available`)
         setSaving(true)
         try {
-            const res = await API.post('/transactions', form, { headers: authHeader() })
-            setSuccess(`✓ Sale recorded — Margin: ${money(res.data.margin)}`)
+            const payload = { ...form, allow_credit_override: allowOverride }
+            const res = await API.post('/transactions', payload, { headers: authHeader() })
+            const invNote = res.data.invoice_number ? ` · Invoice ${res.data.invoice_number}` : ''
+            setSuccess(`✓ Sale recorded — Margin: ${money(res.data.margin)}${invNote}`)
             setForm(emptyForm); setSelectedThan(null); setSearch(''); loadAll()
-        } catch (e) { setError(e?.response?.data?.error || 'Sale failed') }
+        } catch (e) {
+            if (e?.response?.status === 409 && e?.response?.data?.code === 'CREDIT_LIMIT_EXCEEDED') {
+                setCreditWarning(e.response.data)
+            } else {
+                setError(e?.response?.data?.error || 'Sale failed')
+            }
+        }
         finally { setSaving(false) }
     }
+
+    const handleSubmit = async e => {
+        e.preventDefault()
+        await submitSale(false)
+    }
+
+    const selectedRetailer = retailers.find(r => String(r.retailer_id) === String(form.retailer_id)) || null
 
     const margin = previewMargin()
 
@@ -232,6 +253,13 @@ export default function SaleRecorder({ user }) {
                                 <option value="">Walk-in / Unknown</option>
                                 {retailers.map(r => <option key={r.retailer_id} value={r.retailer_id}>{r.shop_name}{r.market_location ? ` — ${r.market_location}` : ''}</option>)}
                             </select>
+                            {selectedRetailer && (
+                                <span style={{ fontSize: 11, color: 'var(--color-text-muted)', marginTop: 2 }}>
+                                    Bal: <b>{money(selectedRetailer.outstanding_balance)}</b>
+                                    {selectedRetailer.credit_limit ? ` / Limit: ${money(selectedRetailer.credit_limit)}` : ' · No cap'}
+                                    {selectedRetailer.credit_days ? ` (${selectedRetailer.credit_days}d terms)` : ''}
+                                </span>
+                            )}
                         </label>
 
                         <label style={labelStyle}>
@@ -255,10 +283,26 @@ export default function SaleRecorder({ user }) {
                             <span style={capStyle}>Payment Status</span>
                             <select name="payment_status" value={form.payment_status} onChange={handleChange} className="input">
                                 <option value="paid">Paid</option>
-                                <option value="pending">Pending</option>
+                                <option value="pending">Pending (Credit)</option>
                                 <option value="partial">Partial</option>
                             </select>
                         </label>
+                        <label style={labelStyle}>
+                            <span style={capStyle}>Payment Mode</span>
+                            <select name="payment_method" value={form.payment_method} onChange={handleChange} className="input">
+                                <option value="cash">Cash</option>
+                                <option value="bank">Bank Transfer</option>
+                                <option value="upi">UPI / QR</option>
+                                <option value="credit">On Credit</option>
+                                <option value="mixed">Mixed</option>
+                            </select>
+                        </label>
+                        {form.payment_status === 'partial' && (
+                            <label style={labelStyle}>
+                                <span style={capStyle}>Initial Paid (NPR)</span>
+                                <input name="initial_paid" type="number" step="0.01" min="0" value={form.initial_paid} onChange={handleChange} className="input" placeholder="Amount collected now" />
+                            </label>
+                        )}
                         <label style={labelStyle}>
                             <span style={capStyle}>Sale Date</span>
                             <input name="sale_date" type="date" value={form.sale_date} onChange={handleChange} className="input" />
@@ -267,7 +311,23 @@ export default function SaleRecorder({ user }) {
                             <span style={capStyle}>Notes</span>
                             <input name="notes" value={form.notes} onChange={handleChange} className="input" placeholder="Optional" />
                         </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 18, fontSize: 13, cursor: 'pointer' }}>
+                            <input type="checkbox" name="generate_invoice" checked={form.generate_invoice} onChange={handleChange} />
+                            <span>Auto-generate Tax Invoice</span>
+                        </label>
                     </div>
+
+                    {creditWarning && (
+                        <div style={{ marginBottom: '1rem', padding: '0.85rem 1rem', borderRadius: 8, background: '#fff7ed', border: '1px solid #fdba74', fontSize: 13, color: '#9a3412' }}>
+                            <div style={{ fontWeight: 700, marginBottom: 4 }}>⚠️ {creditWarning.error}</div>
+                            <div style={{ marginBottom: 8 }}>
+                                Current Balance: <b>{money(creditWarning.currentOutstanding)}</b> · Credit Limit: <b>{money(creditWarning.creditLimit)}</b> · After Sale: <b>{money(creditWarning.projectedOutstanding)}</b>
+                            </div>
+                            <button type="button" className="btn btn-primary" style={{ fontSize: 12, padding: '4px 12px' }} disabled={saving} onClick={() => submitSale(true)}>
+                                Override Credit Limit & Record Sale
+                            </button>
+                        </div>
+                    )}
 
                     {/* ── Margin preview ── */}
                     {margin !== null && (
@@ -300,7 +360,7 @@ export default function SaleRecorder({ user }) {
                         <table style={{ width: '100%', fontSize: 13, borderCollapse: 'collapse' }}>
                             <thead>
                                 <tr style={{ background: 'var(--color-surface-offset)', textAlign: 'left' }}>
-                                    {['Date','Than','Fabric','Retailer','Qty','Price/m','Discount','Margin','Payment'].map(h =>
+                                    {['Date','Than','Fabric','Retailer','Qty','Price/m','Discount','Margin','Payment','Invoice'].map(h =>
                                         <th key={h} style={{ padding: '7px 10px', whiteSpace: 'nowrap' }}>{h}</th>
                                     )}
                                 </tr>
@@ -321,6 +381,14 @@ export default function SaleRecorder({ user }) {
                                                 {s.payment_status}
                                             </span>
                                         </td>
+                                        <td style={{ padding: '7px 10px' }}>
+                                            {s.invoice_id ? (
+                                                <button type="button" className="btn btn-secondary" style={{ fontSize: 11, padding: '2px 8px' }}
+                                                    onClick={() => setActiveInvoiceId(s.invoice_id)}>
+                                                    🧾 {s.invoice_number}
+                                                </button>
+                                            ) : '—'}
+                                        </td>
                                     </tr>
                                 ))}
                             </tbody>
@@ -328,6 +396,12 @@ export default function SaleRecorder({ user }) {
                     </div>
                 }
             </section>
+
+            <TaxInvoiceModal
+                invoiceId={activeInvoiceId}
+                onClose={() => setActiveInvoiceId(null)}
+                onPaid={loadAll}
+            />
         </div>
     )
 }

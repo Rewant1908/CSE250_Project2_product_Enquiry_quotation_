@@ -22,6 +22,7 @@ import { createHmac }      from 'crypto'
 import { checkPermission } from '../middleware/checkPermission.js'
 import logger              from '../logger.js'
 import pool                from '../db.js'
+import { runWithTenant, getOrgId } from '../tenantContext.js'
 import {
     parseIntent,
     queryInventory,
@@ -41,17 +42,24 @@ import {
     fmtDispatch,
     fmtStockOffers,
 } from '../services/dealerMessageFormatter.js'
+import { setIfAbsent }             from '../cache.js'
+import { enqueue, QUEUES, JOBS }   from '../queue/index.js'
+import config                      from '../config.js'
 
 const router = Router()
 
 // ── Signature verification ────────────────────────────────────────────────────
 function verifySignature(rawBody, signatureHeader) {
-    if (!signatureHeader?.startsWith('sha256=')) return false
     const secret = process.env.WHATSAPP_APP_SECRET
     if (!secret) {
+        if (config.isProd) {
+            logger.error('[whatsapp] WHATSAPP_APP_SECRET not set — rejecting webhook (production)')
+            return false
+        }
         logger.warn('[whatsapp] WHATSAPP_APP_SECRET not set — skipping signature check (dev mode)')
         return true
     }
+    if (!signatureHeader?.startsWith('sha256=')) return false
     const expected = 'sha256=' + createHmac('sha256', secret)
         .update(rawBody)
         .digest('hex')
@@ -64,14 +72,28 @@ function verifySignature(rawBody, signatureHeader) {
 }
 
 // ── GET /api/whatsapp/webhook — Meta verification ────────────────────────────
-function verifyWebhookChallenge(req, res) {
+async function verifyWebhookChallenge(req, res) {
     const mode      = req.query['hub.mode']
     const token     = req.query['hub.verify_token']
     const challenge = req.query['hub.challenge']
 
-    if (mode === 'subscribe' && token === process.env.WHATSAPP_VERIFY_TOKEN) {
-        logger.info('[whatsapp] Webhook verified by Meta')
-        return res.status(200).send(challenge)
+    if (mode === 'subscribe' && token) {
+        if (process.env.WHATSAPP_VERIFY_TOKEN && token === process.env.WHATSAPP_VERIFY_TOKEN) {
+            logger.info('[whatsapp] Webhook verified by Meta (env token)')
+            return res.status(200).send(challenge)
+        }
+        try {
+            const [orgMatch] = await pool.query(
+                `SELECT organization_id FROM organizations WHERE whatsapp_verify_token = ? AND is_active = 1 LIMIT 1`,
+                [String(token)]
+            )
+            if (orgMatch) {
+                logger.info({ orgId: orgMatch.organization_id }, '[whatsapp] Webhook verified by Meta (tenant token)')
+                return res.status(200).send(challenge)
+            }
+        } catch (err) {
+            logger.warn({ err: err.message }, '[whatsapp] tenant verify_token check failed')
+        }
     }
     logger.warn({ mode, token }, '[whatsapp] Webhook verification failed')
     res.sendStatus(403)
@@ -82,17 +104,44 @@ router.get('/webhook', verifyWebhookChallenge)
 
 // ── POST /api/whatsapp/webhook — inbound message handler ─────────────────────
 // Returns 200 immediately — all processing is async.
-function acceptWebhook(req, res) {
+//
+// Milestone 1:
+//   - Meta redelivers webhooks it thinks were missed. Each message id is
+//     claimed once in Redis (SET NX, 24 h) so a redelivery never produces a
+//     second reply — even when it lands on a different replica.
+//   - Processing runs on the BullMQ 'whatsapp' queue (survives API restarts);
+//     inline fallback when Redis is unavailable.
+const DEDUPE_TTL_SECONDS = 24 * 60 * 60
+
+async function acceptWebhook(req, res) {
     const sig     = req.headers['x-hub-signature-256']
     const rawBody = req.rawBody
-    if (rawBody && !verifySignature(rawBody, sig)) {
-        logger.warn('[whatsapp] Invalid signature — rejecting')
+    if (!rawBody || !verifySignature(rawBody, sig)) {
+        logger.warn('[whatsapp] Invalid or missing signature — rejecting')
         return res.sendStatus(403)
     }
     res.sendStatus(200)
-    handleInboundAsync(req.body).catch(err =>
-        logger.error({ err }, '[whatsapp] Unhandled async error in handleInboundAsync')
-    )
+
+    try {
+        const msg = req.body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0]
+        if (!msg) return // delivery/read status callbacks — nothing to do
+
+        if (msg.id) {
+            const first = await setIfAbsent(`whatsapp:msg:${msg.id}`, 1, DEDUPE_TTL_SECONDS)
+            if (first === false) {
+                logger.info({ id: msg.id }, '[whatsapp] duplicate delivery ignored')
+                return
+            }
+        }
+
+        const queued = await enqueue(QUEUES.WHATSAPP, JOBS.WHATSAPP_INBOUND, { body: req.body }, {
+            attempts: 1, // never retry: a partial run may already have replied
+            jobId:    msg.id ? `inbound-${String(msg.id).replace(/:/g, '_')}` : undefined,
+        })
+        if (!queued) await handleInboundAsync(req.body)
+    } catch (err) {
+        logger.error({ err }, '[whatsapp] Unhandled async error in acceptWebhook')
+    }
 }
 
 router.post('/', acceptWebhook)
@@ -127,15 +176,16 @@ async function handleDealerCommand(from, dealer, text) {
     const { command, ref } = parseDealerCommand(text)
     if (!command) return false
 
+    const orgId = dealer.organization_id || getOrgId(1)
     let reply
     if (command === 'dispatch') {
-        reply = fmtDispatch(await getDealerDispatchRows(dealer.user_id, ref), ref)
+        reply = fmtDispatch(await getDealerDispatchRows(dealer.user_id, ref, orgId), ref)
     } else if (command === 'pending_orders') {
-        reply = fmtPendingOrders(await getDealerPendingOrders(dealer.user_id))
+        reply = fmtPendingOrders(await getDealerPendingOrders(dealer.user_id, orgId))
     } else if (command === 'receivables') {
-        reply = fmtReceivables(await getDealerReceivables(dealer.user_id))
+        reply = fmtReceivables(await getDealerReceivables(dealer.user_id, orgId))
     } else if (command === 'stock_offers') {
-        reply = fmtStockOffers(await getDealerStockOffers())
+        reply = fmtStockOffers(await getDealerStockOffers(orgId))
     }
 
     if (!reply) return false
@@ -143,7 +193,8 @@ async function handleDealerCommand(from, dealer, text) {
     return true
 }
 
-async function getDealerPendingOrders(userId) {
+async function getDealerPendingOrders(userId, orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
@@ -157,10 +208,11 @@ async function getDealerPendingOrders(userId) {
              FROM quotations q
              LEFT JOIN customers c ON c.customer_id = q.customer_id
              WHERE q.user_id = ?
+               AND q.organization_id = ?
                AND q.status IN ('draft', 'pending', 'sent')
              ORDER BY q.created_at DESC
              LIMIT ?`,
-            [userId, 10]
+            [userId, org, 10]
         )
     } finally {
         if (conn) {
@@ -170,7 +222,8 @@ async function getDealerPendingOrders(userId) {
     }
 }
 
-async function getDealerReceivables(userId) {
+async function getDealerReceivables(userId, orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
@@ -180,8 +233,9 @@ async function getDealerReceivables(userId) {
                 DATEDIFF(CURDATE(), DATE(q.updated_at)) AS days_outstanding
              FROM quotations q
              WHERE q.user_id = ?
+               AND q.organization_id = ?
                AND q.status = 'accepted'`,
-            [userId]
+            [userId, org]
         )
         const buckets = { current: 0, overdue_30: 0, overdue_60: 0, overdue_90: 0 }
         let total = 0
@@ -200,7 +254,8 @@ async function getDealerReceivables(userId) {
     }
 }
 
-async function getDealerStockOffers() {
+async function getDealerStockOffers(orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
@@ -234,23 +289,25 @@ async function getDealerStockOffers() {
              LEFT JOIN inventory_movements im ON im.than_id = t.than_id
              WHERE t.remaining_stock > 0
                AND t.movement_speed IN ('slow', 'dead')
+               AND t.organization_id = ?
              GROUP BY t.than_id, t.than_code, t.fabric_type, t.color, t.design,
                       t.remaining_stock, t.selling_price, t.movement_speed, t.image_url, t.created_at
              ORDER BY CASE t.movement_speed WHEN 'dead' THEN 0 ELSE 1 END,
                       DATEDIFF(CURDATE(), DATE(COALESCE(MAX(im.movement_date), t.created_at))) DESC
              LIMIT ?`,
-            [60, 25, 15, 10, 60, 0.25, 0.15, 0.10, 10]
+            [60, 25, 15, 10, 60, 0.25, 0.15, 0.10, org, 10]
         )
     } finally {
         if (conn) conn.release()
     }
 }
 
-async function getDealerDispatchRows(userId, ref) {
+async function getDealerDispatchRows(userId, ref, orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
-        const params = [userId]
+        const params = [userId, org]
         let refClause = ''
         if (ref) {
             const refDigits = String(ref).replace(/\D/g, '')
@@ -277,6 +334,7 @@ async function getDealerDispatchRows(userId, ref) {
              LEFT JOIN orders     o ON o.quotation_id = q.quotation_id
              LEFT JOIN dispatches d ON d.order_id = o.order_id
              WHERE q.user_id = ?
+               AND q.organization_id = ?
                AND q.status = 'accepted'
                ${refClause}
              ORDER BY COALESCE(d.dispatch_date, q.updated_at) DESC
@@ -319,22 +377,37 @@ async function getDealerDispatchRows(userId, ref) {
 }
 
 // ── Async inbound handler ─────────────────────────────────────────────────────
-async function handleInboundAsync(body) {
+export async function handleInboundAsync(body) {
     const entry   = body?.entry?.[0]
     const changes = entry?.changes?.[0]
     if (changes?.field !== 'messages') return
 
-    const value    = changes.value
-    const messages = value?.messages
+    const value         = changes.value
+    const phoneNumberId = value?.metadata?.phone_number_id || null
+    const messages      = value?.messages
     if (!messages?.length) return
+
+    let webhookOrgId = null
+    if (phoneNumberId) {
+        try {
+            const [orgRow] = await pool.query(
+                `SELECT organization_id FROM organizations WHERE whatsapp_phone_number_id = ? AND is_active = 1 LIMIT 1`,
+                [String(phoneNumberId)]
+            )
+            if (orgRow) webhookOrgId = Number(orgRow.organization_id)
+        } catch (err) {
+            logger.warn({ err: err.message, phoneNumberId }, '[whatsapp] org phone_number_id lookup failed')
+        }
+    }
 
     const msg  = messages[0]
     const from = msg.from
 
-    logger.info({ from, type: msg.type }, '[whatsapp] inbound message')
+    logger.info({ from, type: msg.type, phoneNumberId, webhookOrgId }, '[whatsapp] inbound message')
 
     // ── Resolve dealer identity first ────────────────────────────────────────
     const dealer = await resolveDealer(from, pool)
+    const activeOrgId = webhookOrgId || dealer?.organization_id || 1
 
     // ── Text message ─────────────────────────────────────────────────────────
     if (msg.type === 'text') {
@@ -348,59 +421,72 @@ async function handleInboundAsync(body) {
             return
         }
 
+        if (webhookOrgId && dealer.organization_id && Number(dealer.organization_id) !== Number(webhookOrgId)) {
+            logger.warn({ from, dealerOrg: dealer.organization_id, webhookOrgId }, '[whatsapp] cross-tenant dealer mismatch blocked')
+            await sendWhatsAppMessage(from, fmtUnknownDealer())
+            return
+        }
+
         logger.info(
-            { from, user_id: dealer.user_id, role: dealer.role },
+            { from, user_id: dealer.user_id, role: dealer.role, orgId: activeOrgId },
             '[whatsapp] dealer identified'
         )
 
-        if (await handleDealerCommand(from, dealer, text)) {
-            return
-        }
+        await runWithTenant({
+            orgId: activeOrgId,
+            userId: dealer.user_id,
+            role: dealer.role || 'dealer',
+        }, async () => {
+            if (await handleDealerCommand(from, dealer, text)) {
+                return
+            }
 
-        const intent = parseIntent(text)
-        logger.debug({ intent }, '[whatsapp] parsed intent')
+            const intent = parseIntent(text)
+            logger.debug({ intent }, '[whatsapp] parsed intent')
 
-        // ── Help message — fast path ──────────────────────────────────────
-        if (intent.intent === 'help') {
-            await sendWhatsAppMessage(from, formatReply([], intent))
-            return
-        }
+            // ── Help message — fast path ──────────────────────────────────────
+            if (intent.intent === 'help') {
+                await sendWhatsAppMessage(from, formatReply([], intent))
+                return
+            }
 
-        // ── Image request — fast path ─────────────────────────────────────
-        if (intent.intent === 'image_request') {
-            await handleImageRequest(from, intent.than_code)
-            return
-        }
+            // ── Image request — fast path ─────────────────────────────────────
+            if (intent.intent === 'image_request') {
+                await handleImageRequest(from, intent.than_code, dealer.organization_id || 1)
+                return
+            }
 
-        // ── Inventory search — fast path ──────────────────────────────────
-        let results = []
-        try {
-            results = await queryInventory(intent, pool)
-        } catch (err) {
-            logger.error({ err }, '[whatsapp] queryInventory failed')
-        }
+            // ── Inventory search — fast path ──────────────────────────────────
+            let results = []
+            try {
+                results = await queryInventory({ ...intent, orgId: dealer.organization_id || 1 }, pool)
+            } catch (err) {
+                logger.error({ err }, '[whatsapp] queryInventory failed')
+            }
 
-        const { confident } = confidenceCheck(results, intent)
-        if (confident) {
-            await sendWhatsAppMessage(from, formatReply(results, intent))
-            return
-        }
+            const { confident } = confidenceCheck(results, intent)
+            if (confident) {
+                await sendWhatsAppMessage(from, formatReply(results, intent))
+                return
+            }
 
-        // ── Dealer agent fallback — personalised, scoped to user_id ──────
-        logger.info({ from, user_id: dealer.user_id }, '[whatsapp] routing to dealerAgentFallback')
-        const agentReply = await dealerAgentFallback(text, pool, {
-            userId:   dealer.user_id,
-            phone:    from,
-            shopName: dealer.retailer_name || dealer.full_name || dealer.username,
+            // ── Dealer agent fallback — personalised, scoped to user_id ──────
+            logger.info({ from, user_id: dealer.user_id }, '[whatsapp] routing to dealerAgentFallback')
+            const agentReply = await dealerAgentFallback(text, pool, {
+                userId:   dealer.user_id,
+                phone:    from,
+                shopName: dealer.retailer_name || dealer.full_name || dealer.username,
+                orgId:    dealer.organization_id || 1,
+            })
+
+            if (agentReply) {
+                await sendWhatsAppMessage(from, agentReply)
+                return
+            }
+
+            // Final fallback — human salesperson
+            await fallbackToSalesperson(from, text)
         })
-
-        if (agentReply) {
-            await sendWhatsAppMessage(from, agentReply)
-            return
-        }
-
-        // Final fallback — human salesperson
-        await fallbackToSalesperson(from, text)
     }
 
     // ── Image message — image cataloging pipeline ─────────────────────────────
@@ -418,9 +504,10 @@ async function handleInboundAsync(body) {
                 let conn
                 try {
                     conn = await pool.getConnection()
+                    const orgId = dealer ? (dealer.organization_id || 1) : 1
                     const result = await conn.query(
-                        'UPDATE thans SET image_url = ? WHERE UPPER(than_code) = ?',
-                        [imageUrl, caption]
+                        'UPDATE thans SET image_url = ? WHERE UPPER(than_code) = ? AND organization_id = ?',
+                        [imageUrl, caption, orgId]
                     )
                     const matched = Number(result.affectedRows) > 0
                     logger.info({ caption, matched }, '[whatsapp] image cataloged')
@@ -445,15 +532,16 @@ async function handleInboundAsync(body) {
 }
 
 // ── Image request handler ─────────────────────────────────────────────────────
-async function handleImageRequest(from, thanCode) {
+async function handleImageRequest(from, thanCode, orgId) {
+    const org = orgId || getOrgId(1)
     let conn
     try {
         conn = await pool.getConnection()
         const [row] = await conn.query(
             `SELECT than_id, than_code, fabric_type, color, design,
                     remaining_stock, selling_price, image_url
-             FROM thans WHERE UPPER(than_code) = ?`,
-            [thanCode.toUpperCase()]
+             FROM thans WHERE UPPER(than_code) = ? AND organization_id = ?`,
+            [thanCode.toUpperCase(), org]
         )
         if (!row) {
             await sendWhatsAppMessage(from, `Than code "${thanCode}" not found. Please check and try again.`)

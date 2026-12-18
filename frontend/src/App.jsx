@@ -19,6 +19,8 @@ import DealerAgeingStock    from './components/DealerAgeingStock'
 import DealerDispatches     from './components/DealerDispatches'
 import Header               from './components/Header'
 import Footer               from './components/Footer'
+import SaasWorkspaceModal   from './components/SaasWorkspaceModal'
+import API                  from './api'
 import { USER_TABS, ADMIN_TABS } from './constants/tabs'
 // theme.css imported first so App.css admin styles always win on shared selectors
 import './theme.css'
@@ -73,6 +75,14 @@ function App() {
     })
     const [activeTab, setActiveTab]           = useState(0)
     const [sessionExpired, setSessionExpired] = useState(false)
+    const [prefillThan, setPrefillThan]       = useState(null)
+    const [orgs, setOrgs]                     = useState([])
+    const [workspaceOpen, setWorkspaceOpen]   = useState(false)
+
+    const handleQuoteThan = (thanOffer) => {
+        setPrefillThan(thanOffer)
+        setActiveTab(2) // Create Quotation tab
+    }
 
     const handleLogin = (u) => {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(u))
@@ -83,9 +93,41 @@ function App() {
     const handleLogout = () => {
         localStorage.removeItem(STORAGE_KEY)
         localStorage.removeItem(TOKEN_KEY)
+        setOrgs([])
+        setWorkspaceOpen(false)
         setUser(null)
         setActiveTab(0)
     }
+
+    const handleSwitchOrg = async (organization_id) => {
+        try {
+            const res = await API.post('/auth/switch-org', { organization_id })
+            const d = res.data
+            if (d.token) localStorage.setItem(TOKEN_KEY, d.token)
+            const nextUser = {
+                user_id:        d.user_id,
+                username:       d.username,
+                role:           d.role,
+                platform_role:  d.platform_role || 'user',
+                org_id:         d.org_id,
+                org_name:       d.org_name,
+                org_slug:       d.org_slug,
+                plan:           d.plan || 'starter',
+                invoice_prefix: d.invoice_prefix || 'KTI',
+                logo_url:       d.logo_url || null,
+            }
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(nextUser))
+            setUser(nextUser)
+            setActiveTab(0)
+        } catch (err) {
+            console.error('Switch org failed:', err)
+        }
+    }
+
+    useEffect(() => {
+        if (!user?.user_id) return
+        API.get('/saas/my-orgs').then(r => setOrgs(r.data?.orgs || [])).catch(() => {})
+    }, [user?.user_id, user?.org_id])
 
     useEffect(() => {
         const handleExpiry = () => {
@@ -101,7 +143,7 @@ function App() {
 
     if (!user) return <LoginPage onLogin={handleLogin} />
 
-    const isAdmin = user.role === 'admin'
+    const isAdmin = user.role === 'admin' || user.role === 'owner'
 
     const sessionBanner = sessionExpired && (
         <div style={{
@@ -119,20 +161,37 @@ function App() {
         </div>
     )
 
+    const brandName = user.org_name || 'KT Impex'
+    const brandInitials = brandName.split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || 'KT'
+
     // ── Admin layout ─────────────────────────────────────────────────────────
     if (isAdmin) return (
         <div className="app">
             {sessionBanner}
             <header className="navbar">
                 <div className="brand">
-                    <span className="brand-mark">KT</span>
+                    {user.logo_url ? (
+                        <img src={user.logo_url} alt={brandName} style={{ width: 38, height: 38, borderRadius: 8, objectFit: 'cover' }} />
+                    ) : (
+                        <span className="brand-mark">{brandInitials}</span>
+                    )}
                     <span className="brand-copy">
-                        <span className="brand-name">KT Impex</span>
-                        <span className="brand-sub">Premium Textile Wholesale</span>
+                        <span className="brand-name">{brandName}</span>
+                        <span className="brand-sub">Textile Wholesale ERP · {String(user.plan || 'starter').toUpperCase()}</span>
                     </span>
                 </div>
-                <div className="userbar">
-                    <span className="user-pill">Admin: {user.username}</span>
+                <div className="userbar" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    {orgs.length > 1 && (
+                        <select className="input" style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
+                            value={user.org_id || ''} onChange={e => handleSwitchOrg(Number(e.target.value))}>
+                            {orgs.map(o => <option key={o.organization_id} value={o.organization_id}>{o.name} ({o.org_role})</option>)}
+                        </select>
+                    )}
+                    <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '5px 10px' }}
+                        onClick={() => setWorkspaceOpen(true)}>
+                        ⚙ Workspace
+                    </button>
+                    <span className="user-pill">{user.role === 'owner' ? 'Owner' : 'Admin'}: {user.username}</span>
                     <button className="btn btn-logout" onClick={handleLogout}>Logout</button>
                 </div>
             </header>
@@ -160,8 +219,25 @@ function App() {
                 </TabErrorBoundary>
             </main>
             <footer className="admin-footer">
-                <p>KT Impex, Birgunj, Nepal | Dealer quotation and factory sourcing portal</p>
+                <p>{brandName} | Textile ERP Wholesale &amp; Factory Sourcing Portal</p>
             </footer>
+            {workspaceOpen && (
+                <SaasWorkspaceModal
+                    user={user}
+                    onClose={() => setWorkspaceOpen(false)}
+                    onOrgUpdated={(updatedOrg) => {
+                        const nextUser = {
+                            ...user,
+                            org_name: updatedOrg.name || user.org_name,
+                            invoice_prefix: updatedOrg.invoice_prefix || user.invoice_prefix,
+                            logo_url: updatedOrg.logo_url !== undefined ? updatedOrg.logo_url : user.logo_url,
+                            plan: updatedOrg.plan || user.plan,
+                        }
+                        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextUser))
+                        setUser(nextUser)
+                    }}
+                />
+            )}
         </div>
     )
 
@@ -169,7 +245,7 @@ function App() {
     return (
         <div className="dealer-page">
             {sessionBanner}
-            <Header user={user} onLogout={handleLogout} />
+            <Header user={user} onLogout={handleLogout} orgs={orgs} onSwitchOrg={handleSwitchOrg} />
             <nav className="kt-tabs">
                 {USER_TABS.map((tab, i) => (
                     <button key={i}
@@ -181,13 +257,13 @@ function App() {
             </nav>
             <main className="kt-content">
                 <TabErrorBoundary tabKey={activeTab}>
-                    {activeTab === 0 && <DealerDashboard     user={user} />}
+                    {activeTab === 0 && <DealerDashboard     user={user} onQuoteThan={handleQuoteThan} />}
                     {activeTab === 1 && <CustomerForm        user={user} />}
-                    {activeTab === 2 && <QuotationForm       user={user} />}
+                    {activeTab === 2 && <QuotationForm       user={user} prefillThan={prefillThan} onPrefillConsumed={() => setPrefillThan(null)} />}
                     {activeTab === 3 && <QuotationHistory    user={user} />}
                     {activeTab === 4 && <DealerReceivables   user={user} />}
                     {activeTab === 5 && <DealerPendingOrders user={user} />}
-                    {activeTab === 6 && <DealerAgeingStock   user={user} />}
+                    {activeTab === 6 && <DealerAgeingStock   user={user} onQuoteThan={handleQuoteThan} />}
                     {activeTab === 7 && <DealerDispatches    user={user} />}
                 </TabErrorBoundary>
             </main>

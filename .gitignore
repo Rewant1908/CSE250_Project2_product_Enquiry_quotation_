@@ -3,3 +3,4 @@ backend/.env
 .env
 
 .idea/
+backups/

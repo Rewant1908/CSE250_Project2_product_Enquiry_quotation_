@@ -22,10 +22,20 @@ export default function OperationsDashboard({ user }) {
     const [baleMode,        setBaleMode]        = useState('best')
     const [query,           setQuery]           = useState('')
     const [maxPrice,        setMaxPrice]        = useState('')
+    const [remnantsOnly,    setRemnantsOnly]    = useState(false)
     const [loading,         setLoading]         = useState(true)
     const [searching,       setSearching]       = useState(false)
     const [searchDone,      setSearchDone]      = useState(false)
     const [toast,           setToast]           = useState(null)
+    const [transferModal,   setTransferModal]   = useState(null) // than row
+    const [transferForm,    setTransferForm]    = useState({ to_location: '', notes: '' })
+    const [adjustModal,     setAdjustModal]     = useState(null) // { than, movements }
+    const [adjustForm,      setAdjustForm]      = useState({ adjustment_type: 'adjustment', deduct_meters: '', new_stock: '', mark_remnant: false, notes: '' })
+    const [savingAction,    setSavingAction]    = useState(false)
+    const [bundles,         setBundles]         = useState([])
+    const [selectedThanIds, setSelectedThanIds] = useState([])
+    const [bundleModal,     setBundleModal]     = useState(false)
+    const [bundleForm,      setBundleForm]      = useState({ bundle_name: '', bundle_code: '', bundle_price_per_meter: '', notes: '' })
 
     const authHeader = useCallback(
         () => ({ 'x-user-id': String(user.user_id), 'x-user-role': user.role }),
@@ -40,13 +50,14 @@ export default function OperationsDashboard({ user }) {
     const loadDashboard = useCallback(async () => {
         setLoading(true)
         try {
-            const [dashRes, retailersRes, marginsRes, marginRetRes, baleBestRes, baleWorstRes] = await Promise.all([
+            const [dashRes, retailersRes, marginsRes, marginRetRes, baleBestRes, baleWorstRes, bundleRes] = await Promise.all([
                 API.get('/operations/dashboard',          { headers: authHeader() }),
                 API.get('/analytics/top-retailers',       { headers: authHeader() }),
                 API.get('/analytics/margin-per-supplier', { headers: authHeader() }),
                 API.get('/analytics/margin-per-retailer', { headers: authHeader() }),
                 API.get('/analytics/bale-performance',    { headers: authHeader(), params: { mode: 'best',  limit: 5 } }),
                 API.get('/analytics/bale-performance',    { headers: authHeader(), params: { mode: 'worst', limit: 5 } }),
+                API.get('/operations/bundles',            { headers: authHeader() }).catch(() => ({ data: [] })),
             ])
             setDashboard(dashRes.data)
             setTopRetailers(Array.isArray(retailersRes.data)   ? retailersRes.data   : [])
@@ -56,6 +67,7 @@ export default function OperationsDashboard({ user }) {
                 best:  Array.isArray(baleBestRes.data?.rows)  ? baleBestRes.data.rows  : [],
                 worst: Array.isArray(baleWorstRes.data?.rows) ? baleWorstRes.data.rows : [],
             })
+            setBundles(Array.isArray(bundleRes.data) ? bundleRes.data : [])
         } catch (err) {
             showToast(err?.response?.data?.error || err.message || 'Could not load dashboard', 'error')
         } finally {
@@ -63,11 +75,13 @@ export default function OperationsDashboard({ user }) {
         }
     }, [authHeader])
 
-    const searchInventory = useCallback(async () => {
+    const searchInventory = useCallback(async (overrideRemnants) => {
         setSearching(true)
         const params = {}
         if (query.trim()) params.q = query.trim()
         if (maxPrice)     params.max_price = maxPrice
+        const useRemnants = overrideRemnants !== undefined ? overrideRemnants : remnantsOnly
+        if (useRemnants)  params.remnants_only = 'true'
         try {
             const res = await API.get('/inventory/search', { params, headers: authHeader() })
             setInventory(Array.isArray(res.data) ? res.data : [])
@@ -77,7 +91,110 @@ export default function OperationsDashboard({ user }) {
         } finally {
             setSearching(false)
         }
-    }, [query, maxPrice, authHeader])
+    }, [query, maxPrice, remnantsOnly, authHeader])
+
+    const toggleThanSelect = (id) => {
+        setSelectedThanIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])
+    }
+
+    const handleCreateBundle = async (e) => {
+        e.preventDefault()
+        if (!bundleForm.bundle_name.trim() || selectedThanIds.length === 0) return
+        setSavingAction(true)
+        try {
+            const res = await API.post('/operations/bundles', {
+                bundle_name: bundleForm.bundle_name.trim(),
+                bundle_code: bundleForm.bundle_code.trim() || null,
+                than_ids: selectedThanIds,
+                bundle_price_per_meter: bundleForm.bundle_price_per_meter !== '' ? Number(bundleForm.bundle_price_per_meter) : undefined,
+                notes: bundleForm.notes.trim() || null,
+            }, { headers: authHeader() })
+            showToast(`Bundle ${res.data?.bundle?.bundle_code || ''} created!`, 'success')
+            setBundleModal(false)
+            setSelectedThanIds([])
+            setBundleForm({ bundle_name: '', bundle_code: '', bundle_price_per_meter: '', notes: '' })
+            loadDashboard()
+            if (searchDone) searchInventory()
+        } catch (err) {
+            showToast(err?.response?.data?.error || 'Could not create bundle', 'error')
+        } finally {
+            setSavingAction(false)
+        }
+    }
+
+    const handleSellBundle = async (bundleId) => {
+        try {
+            const res = await API.post(`/operations/bundles/${bundleId}/sell`, { payment_method: 'cash' }, { headers: authHeader() })
+            showToast(`Bundle sold! Cleared ${res.data?.cleared_thans || 0} rolls.`, 'success')
+            loadDashboard()
+            if (searchDone) searchInventory()
+        } catch (err) {
+            showToast(err?.response?.data?.error || 'Could not sell bundle', 'error')
+        }
+    }
+
+    const openTransfer = (row) => {
+        setTransferForm({ to_location: row.warehouse_location || '', notes: '' })
+        setTransferModal(row)
+    }
+
+    const handleTransferSubmit = async (e) => {
+        e.preventDefault()
+        if (!transferModal || !transferForm.to_location.trim()) return
+        setSavingAction(true)
+        try {
+            await API.post(`/operations/thans/${transferModal.than_id}/transfer`, transferForm, { headers: authHeader() })
+            showToast(`Moved ${transferModal.than_code} → ${transferForm.to_location}`, 'success')
+            setTransferModal(null)
+            searchInventory()
+        } catch (err) {
+            showToast(err?.response?.data?.error || 'Transfer failed', 'error')
+        } finally {
+            setSavingAction(false)
+        }
+    }
+
+    const openAdjust = async (row) => {
+        setAdjustForm({
+            adjustment_type: 'adjustment',
+            deduct_meters: '',
+            new_stock: String(row.remaining_stock ?? ''),
+            mark_remnant: Boolean(row.is_remnant) || Number(row.remaining_stock) < 3,
+            notes: '',
+        })
+        setAdjustModal({ than: row, movements: [] })
+        try {
+            const res = await API.get(`/operations/thans/${row.than_id}/movements`, { headers: authHeader() })
+            setAdjustModal({ than: row, movements: res.data?.movements || [] })
+        } catch {}
+    }
+
+    const handleAdjustSubmit = async (e) => {
+        e.preventDefault()
+        if (!adjustModal?.than) return
+        setSavingAction(true)
+        try {
+            const payload = {
+                adjustment_type: adjustForm.adjustment_type,
+                mark_remnant: adjustForm.mark_remnant,
+                notes: adjustForm.notes,
+            }
+            if (adjustForm.deduct_meters !== '' && Number(adjustForm.deduct_meters) > 0) {
+                payload.deduct_meters = Number(adjustForm.deduct_meters)
+            } else if (adjustForm.new_stock !== '') {
+                payload.new_stock = Number(adjustForm.new_stock)
+            }
+            const res = await API.post(`/operations/thans/${adjustModal.than.than_id}/adjust`, payload, { headers: authHeader() })
+            showToast(`Adjusted ${adjustModal.than.than_code}: ${res.data.old_stock}m → ${res.data.new_stock}m`, 'success')
+            setAdjustModal(null)
+            searchInventory()
+            loadDashboard()
+        } catch (err) {
+            showToast(err?.response?.data?.error || 'Adjustment failed', 'error')
+        } finally {
+            setSavingAction(false)
+        }
+    }
 
     useEffect(() => { loadDashboard() }, [loadDashboard])
 
@@ -438,12 +555,12 @@ export default function OperationsDashboard({ user }) {
                         <p className="muted-copy">Search by fabric, colour, design, category, than code, or warehouse location.</p>
                     </div>
                 </div>
-                <div className="search-row">
+                <div className="search-row" style={{ flexWrap: 'wrap' }}>
                     <input
                         value={query}
                         onChange={e => setQuery(e.target.value)}
                         onKeyDown={e => e.key === 'Enter' && searchInventory()}
-                        placeholder="e.g. black floral cotton"
+                        placeholder="e.g. black floral cotton, shade L-04, Rack-A1"
                     />
                     <input
                         type="number"
@@ -452,22 +569,52 @@ export default function OperationsDashboard({ user }) {
                         onChange={e => setMaxPrice(e.target.value)}
                         placeholder="Max price/m"
                     />
-                    <button className="btn btn-primary" onClick={searchInventory} disabled={searching}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                        <input
+                            type="checkbox"
+                            checked={remnantsOnly}
+                            onChange={e => {
+                                const val = e.target.checked
+                                setRemnantsOnly(val)
+                                searchInventory(val)
+                            }}
+                        />
+                        <span>Remnants (&lt;3m)</span>
+                    </label>
+                    <button className="btn btn-primary" onClick={() => searchInventory()} disabled={searching}>
                         {searching ? 'Searching…' : 'Search'}
                     </button>
+                    {selectedThanIds.length > 0 && (
+                        <button type="button" className="btn btn-secondary" onClick={() => setBundleModal(true)}>
+                            🎁 Bundle Selected ({selectedThanIds.length})
+                        </button>
+                    )}
                 </div>
 
                 {searchDone && (
                     inventory.length ? (
+                        <div style={{ overflowX: 'auto' }}>
                         <table>
                             <thead>
-                                <tr><th>Than</th><th>Fabric</th><th>Stock</th><th>Price/m</th><th>Margin/m</th><th>Location</th><th>Speed</th></tr>
+                                <tr><th></th><th>Than</th><th>Fabric</th><th>Shade / Width</th><th>Stock</th><th>Price/m</th><th>Margin/m</th><th>Location</th><th>Speed</th><th>Actions</th></tr>
                             </thead>
                             <tbody>
                                 {inventory.map(row => (
                                     <tr key={row.than_id}>
-                                        <td>{row.than_code}</td>
+                                        <td>
+                                            <input type="checkbox" checked={selectedThanIds.includes(row.than_id)} onChange={() => toggleThanSelect(row.than_id)} />
+                                        </td>
+                                        <td>
+                                            <strong>{row.than_code}</strong>
+                                            {(row.is_remnant === 1 || Number(row.remaining_stock) < 3) && (
+                                                <span style={{ marginLeft: 5, background: '#fef3c7', color: '#92400e', fontSize: 10, padding: '1px 6px', borderRadius: 6, fontWeight: 700 }}>Remnant</span>
+                                            )}
+                                        </td>
                                         <td>{[row.color, row.design, row.fabric_type].filter(Boolean).join(' / ')}</td>
+                                        <td style={{ fontSize: 12 }}>
+                                            {row.shade_lot ? `Lot ${row.shade_lot}` : '—'}
+                                            {row.width_inches ? ` · ${row.width_inches}"` : ''}
+                                        </td>
                                         <td>{meters(row.remaining_stock)}</td>
                                         <td>{money(row.selling_price)}</td>
                                         <td className="price-accent">{money(row.margin_per_meter)}</td>
@@ -480,10 +627,19 @@ export default function OperationsDashboard({ user }) {
                                                 {speedLabel[row.movement_speed] || row.movement_speed}
                                             </span>
                                         </td>
+                                        <td style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                            <button type="button" className="btn btn-secondary" style={{ fontSize: 11, padding: '3px 8px' }} onClick={() => openTransfer(row)}>
+                                                📦 Transfer
+                                            </button>
+                                            <button type="button" className="btn btn-secondary" style={{ fontSize: 11, padding: '3px 8px' }} onClick={() => openAdjust(row)}>
+                                                ✂️ Adjust
+                                            </button>
+                                        </td>
                                     </tr>
                                 ))}
                             </tbody>
                         </table>
+                        </div>
                     ) : (
                         <p className="empty-state">No matching thans found.</p>
                     )
@@ -493,7 +649,200 @@ export default function OperationsDashboard({ user }) {
                         Enter a term above and press Search.
                     </p>
                 )}
+
+                {/* Cut-Piece Lot Bundles */}
+                {bundles.length > 0 && (
+                    <div style={{ marginTop: 22, paddingTop: 16, borderTop: '1px solid #e2e8f0' }}>
+                        <h3 style={{ marginBottom: 8, fontSize: 15 }}>Cut-Piece &amp; Remnant Lot Bundles ({bundles.length})</h3>
+                        <div style={{ overflowX: 'auto' }}>
+                            <table>
+                                <thead>
+                                    <tr><th>Bundle</th><th>Category</th><th>Rolls</th><th>Total Meters</th><th>Lot Rate/m</th><th>Total Value</th><th>Status</th><th>Action</th></tr>
+                                </thead>
+                                <tbody>
+                                    {bundles.map(b => (
+                                        <tr key={b.bundle_id}>
+                                            <td><strong>{b.bundle_name}</strong><div style={{ fontSize: 11, color: '#64748b' }}>{b.bundle_code}</div></td>
+                                            <td>{b.fabric_category || 'Mixed'}</td>
+                                            <td style={{ fontSize: 12 }}>{b.than_codes || `${b.item_count} rolls`}</td>
+                                            <td>{meters(b.total_meters)}</td>
+                                            <td>{money(b.bundle_price_per_meter)}</td>
+                                            <td style={{ fontWeight: 700 }}>{money(Number(b.total_meters || 0) * Number(b.bundle_price_per_meter || 0))}</td>
+                                            <td><span className="mini-pill">{b.status}</span></td>
+                                            <td>
+                                                {b.status === 'available' ? (
+                                                    <button type="button" className="btn btn-primary" style={{ fontSize: 11, padding: '3px 9px' }} onClick={() => handleSellBundle(b.bundle_id)}>
+                                                        Sell Lot
+                                                    </button>
+                                                ) : '—'}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                )}
             </section>
+
+            {/* Cut-Piece Lot Bundle Modal */}
+            {bundleModal && (
+                <div className="kt-modal-overlay" onClick={() => setBundleModal(false)}>
+                    <div className="kt-modal" style={{ maxWidth: 460, width: '95%' }} onClick={e => e.stopPropagation()}>
+                        <div className="kt-modal-header">
+                            <h3>Create Cut-Piece Lot Bundle ({selectedThanIds.length} rolls)</h3>
+                            <button className="kt-modal-close" onClick={() => setBundleModal(false)}>✕</button>
+                        </div>
+                        <form onSubmit={handleCreateBundle}>
+                            <div className="kt-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '1rem 1.25rem' }}>
+                                <label style={{ fontSize: 12 }}>
+                                    <span>Bundle Name *</span>
+                                    <input className="input" required placeholder="e.g. Cotton Remnant Value Pack #1"
+                                        value={bundleForm.bundle_name} onChange={e => setBundleForm(f => ({ ...f, bundle_name: e.target.value }))} />
+                                </label>
+                                <label style={{ fontSize: 12 }}>
+                                    <span>Bundle Code (optional)</span>
+                                    <input className="input" placeholder="Auto-generated if blank"
+                                        value={bundleForm.bundle_code} onChange={e => setBundleForm(f => ({ ...f, bundle_code: e.target.value }))} />
+                                </label>
+                                <label style={{ fontSize: 12 }}>
+                                    <span>Bundle Rate / m (defaults to 15% off avg)</span>
+                                    <input type="number" step="0.01" min="0" className="input" placeholder="e.g. 190"
+                                        value={bundleForm.bundle_price_per_meter} onChange={e => setBundleForm(f => ({ ...f, bundle_price_per_meter: e.target.value }))} />
+                                </label>
+                                <label style={{ fontSize: 12 }}>
+                                    <span>Notes</span>
+                                    <input className="input" placeholder="Mixed shades / sample pack notes"
+                                        value={bundleForm.notes} onChange={e => setBundleForm(f => ({ ...f, notes: e.target.value }))} />
+                                </label>
+                            </div>
+                            <div className="kt-modal-footer">
+                                <button type="button" className="btn btn-secondary" onClick={() => setBundleModal(false)}>Cancel</button>
+                                <button type="submit" className="btn btn-primary" disabled={savingAction}>
+                                    {savingAction ? 'Creating…' : 'Create Lot Bundle'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
+
+            {/* Rack-to-Rack Transfer Modal */}
+            {transferModal && (
+                <div className="kt-modal-overlay" onClick={() => setTransferModal(null)}>
+                    <div className="kt-modal" style={{ maxWidth: 460, width: '95%' }} onClick={e => e.stopPropagation()}>
+                        <div className="kt-modal-header">
+                            <h3>Rack Transfer — {transferModal.than_code}</h3>
+                            <button className="kt-modal-close" onClick={() => setTransferModal(null)}>✕</button>
+                        </div>
+                        <form onSubmit={handleTransferSubmit}>
+                            <div className="kt-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '1rem 1.25rem' }}>
+                                <div style={{ fontSize: 13, color: '#475569' }}>
+                                    Current Location: <strong>{transferModal.warehouse_location || 'Unassigned'}</strong> · Stock: <strong>{meters(transferModal.remaining_stock)}</strong>
+                                </div>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                    <span>New Warehouse / Rack Location *</span>
+                                    <input className="input" value={transferForm.to_location}
+                                        onChange={e => setTransferForm(f => ({ ...f, to_location: e.target.value }))}
+                                        placeholder="e.g. Rack-B3" required />
+                                </label>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                    <span>Notes</span>
+                                    <input className="input" value={transferForm.notes}
+                                        onChange={e => setTransferForm(f => ({ ...f, notes: e.target.value }))}
+                                        placeholder="Optional reason for relocation" />
+                                </label>
+                            </div>
+                            <div className="kt-modal-footer">
+                                <button type="button" className="btn btn-secondary" onClick={() => setTransferModal(null)}>Cancel</button>
+                                <button type="submit" className="btn btn-primary" disabled={savingAction}>
+                                    {savingAction ? 'Moving…' : 'Confirm Transfer'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
+
+            {/* Stock Adjustment / Damage / Cut-Piece Modal */}
+            {adjustModal && (
+                <div className="kt-modal-overlay" onClick={() => setAdjustModal(null)}>
+                    <div className="kt-modal" style={{ maxWidth: 600, width: '95%' }} onClick={e => e.stopPropagation()}>
+                        <div className="kt-modal-header">
+                            <h3>Adjust / Shrinkage / Remnant — {adjustModal.than.than_code}</h3>
+                            <button className="kt-modal-close" onClick={() => setAdjustModal(null)}>✕</button>
+                        </div>
+                        <form onSubmit={handleAdjustSubmit}>
+                            <div className="kt-modal-body" style={{ padding: '1rem 1.25rem' }}>
+                                <div style={{ fontSize: 13, marginBottom: 12, color: '#475569' }}>
+                                    Current Stock: <strong>{meters(adjustModal.than.remaining_stock)}</strong> · Location: <strong>{adjustModal.than.warehouse_location || '—'}</strong>
+                                </div>
+                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 12 }}>
+                                    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                        <span>Adjustment Type</span>
+                                        <select className="input" value={adjustForm.adjustment_type}
+                                            onChange={e => setAdjustForm(f => ({ ...f, adjustment_type: e.target.value }))}>
+                                            <option value="adjustment">Audit / Shrinkage Adjustment</option>
+                                            <option value="damage">Damage / Defect Write-off</option>
+                                            <option value="return">Customer Return Restock</option>
+                                        </select>
+                                    </label>
+                                    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                        <span>Deduct Meters (shrinkage/cut loss)</span>
+                                        <input type="number" step="0.01" min="0" className="input" placeholder="e.g. 0.75"
+                                            value={adjustForm.deduct_meters}
+                                            onChange={e => setAdjustForm(f => ({ ...f, deduct_meters: e.target.value }))} />
+                                    </label>
+                                    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                        <span>OR Set Exact Remaining Stock (m)</span>
+                                        <input type="number" step="0.01" min="0" className="input"
+                                            value={adjustForm.new_stock}
+                                            disabled={adjustForm.deduct_meters !== '' && Number(adjustForm.deduct_meters) > 0}
+                                            onChange={e => setAdjustForm(f => ({ ...f, new_stock: e.target.value }))} />
+                                    </label>
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 18, fontSize: 12, cursor: 'pointer' }}>
+                                        <input type="checkbox" checked={adjustForm.mark_remnant}
+                                            onChange={e => setAdjustForm(f => ({ ...f, mark_remnant: e.target.checked }))} />
+                                        <span>Flag as Cut-Piece / Remnant (Katran)</span>
+                                    </label>
+                                    <label style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                        <span>Audit / Adjustment Notes</span>
+                                        <input className="input" placeholder="e.g. Edge damage trimmed, wash shrinkage"
+                                            value={adjustForm.notes}
+                                            onChange={e => setAdjustForm(f => ({ ...f, notes: e.target.value }))} />
+                                    </label>
+                                </div>
+
+                                {(adjustModal.movements || []).length > 0 && (
+                                    <div style={{ marginTop: 10 }}>
+                                        <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>Recent Stock Movements</div>
+                                        <table className="detail-table" style={{ width: '100%', fontSize: 11 }}>
+                                            <thead><tr><th>Date</th><th>Type</th><th>Qty</th><th>From → To</th><th>Notes</th></tr></thead>
+                                            <tbody>
+                                                {adjustModal.movements.slice(0, 6).map(m => (
+                                                    <tr key={m.movement_id}>
+                                                        <td>{String(m.movement_date).slice(0, 10)}</td>
+                                                        <td>{m.movement_type}</td>
+                                                        <td>{Number(m.quantity).toFixed(2)} m</td>
+                                                        <td>{[m.from_location, m.to_location].filter(Boolean).join(' → ') || '—'}</td>
+                                                        <td>{m.notes || '—'}</td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                )}
+                            </div>
+                            <div className="kt-modal-footer">
+                                <button type="button" className="btn btn-secondary" onClick={() => setAdjustModal(null)}>Cancel</button>
+                                <button type="submit" className="btn btn-primary" disabled={savingAction}>
+                                    {savingAction ? 'Saving…' : 'Save Adjustment'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
         </div>
     )
 }

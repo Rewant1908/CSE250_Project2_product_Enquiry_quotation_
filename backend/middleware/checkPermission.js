@@ -3,54 +3,60 @@
  * Verifies JWT from Authorization: Bearer <token> header.
  * Attaches decoded user to req.user.
  *
- * Role 'user' (the DB default for new signups) must have permissions
- * otherwise every non-admin user gets 403 on every request after login.
+ * Milestone 2: Multi-tenancy support.
+ * - Extracts org_id from JWT payload (or X-Organization-Id header).
+ * - Enforces permissions supporting 'owner', 'admin', 'staff', 'dealer', 'user'.
+ * - Runs subsequent middleware and route handlers inside runWithTenant() context.
  */
 
 import jwt from 'jsonwebtoken';
+import config from '../config.js';
+import { runWithTenant } from '../tenantContext.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'CHANGE_ME_IN_PRODUCTION';
+const JWT_SECRET = config.auth.jwtSecret;
 
 const PERMISSION_ROLES = {
-    // Operations / analytics — admin only
-    VIEW_OPERATIONS:          ['admin'],
-    VIEW_ANALYTICS:           ['admin'],
+    // Operations / analytics
+    VIEW_OPERATIONS:          ['owner', 'admin'],
+    VIEW_ANALYTICS:           ['owner', 'admin'],
 
     // Products
-    MANAGE_PRODUCTS:          ['admin'],
+    MANAGE_PRODUCTS:          ['owner', 'admin'],
 
-    // Quotations — 'user' is the default DB role for new signups
-    VIEW_QUOTATIONS:          ['admin', 'dealer', 'user'],
-    CREATE_QUOTATION:         ['admin', 'dealer', 'user'],
-    UPDATE_QUOTATION:         ['admin'],
-    MANAGE_QUOTATION_STATUS:  ['admin'],
-    DELETE_QUOTATION:         ['admin'],
+    // Quotations
+    VIEW_QUOTATIONS:          ['owner', 'admin', 'dealer', 'user', 'staff'],
+    CREATE_QUOTATION:         ['owner', 'admin', 'dealer', 'user', 'staff'],
+    UPDATE_QUOTATION:         ['owner', 'admin'],
+    MANAGE_QUOTATION_STATUS:  ['owner', 'admin'],
+    DELETE_QUOTATION:         ['owner', 'admin'],
 
     // Retailers
-    VIEW_RETAILERS:           ['admin', 'user', 'dealer'],
-    CREATE_RETAILER:          ['admin', 'dealer', 'user'],
-    UPDATE_RETAILER:          ['admin'],
-    DELETE_RETAILER:          ['admin'],
+    VIEW_RETAILERS:           ['owner', 'admin', 'user', 'dealer', 'staff'],
+    CREATE_RETAILER:          ['owner', 'admin', 'dealer', 'user', 'staff'],
+    UPDATE_RETAILER:          ['owner', 'admin'],
+    DELETE_RETAILER:          ['owner', 'admin'],
 
     // Suppliers
-    VIEW_SUPPLIERS:           ['admin', 'user', 'dealer'],
-    MANAGE_SUPPLIERS:         ['admin'],
+    VIEW_SUPPLIERS:           ['owner', 'admin', 'user', 'dealer', 'staff'],
+    MANAGE_SUPPLIERS:         ['owner', 'admin'],
 
     // Bales / inventory
-    MANAGE_BALES:             ['admin'],
+    MANAGE_BALES:             ['owner', 'admin'],
 
     // Sales / transactions
-    RECORD_SALE:              ['admin'],
-    VIEW_SALES:               ['admin'],
+    RECORD_SALE:              ['owner', 'admin'],
+    VIEW_SALES:               ['owner', 'admin'],
+
+    // Orders, Dispatches, Invoices & Payments (Admin ERP)
+    MANAGE_ORDERS:            ['owner', 'admin'],
+    MANAGE_INVOICES:          ['owner', 'admin'],
+    RECORD_PAYMENT:           ['owner', 'admin'],
 
     // AI agents
-    USE_AGENTS:               ['admin'],
-    USE_DEALER_AGENT:         ['admin', 'dealer', 'user'],
+    USE_AGENTS:               ['owner', 'admin'],
+    USE_DEALER_AGENT:         ['owner', 'admin', 'dealer', 'user', 'staff'],
 
-    // Issue 1 fix: MANAGE_SYSTEM was used in agents.js but missing here
-    // PUT  /api/agents/memory/:scope      — overwrite agent memory
-    // POST /api/agents/memory/:scope/append — append to agent memory
-    MANAGE_SYSTEM:            ['admin'],
+    MANAGE_SYSTEM:            ['owner', 'admin'],
 };
 
 export function checkPermission(requiredPermission) {
@@ -64,7 +70,7 @@ export function checkPermission(requiredPermission) {
 
         let decoded;
         try {
-            decoded = jwt.verify(token, JWT_SECRET);
+            decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
         } catch (err) {
             if (err.name === 'TokenExpiredError') {
                 return res.status(401).json({ error: 'Token expired — please log in again' });
@@ -84,6 +90,17 @@ export function checkPermission(requiredPermission) {
         }
 
         req.user = decoded;
-        next();
+        const orgId = Number(decoded.org_id || req.headers['x-organization-id'] || 1);
+        req.orgId = orgId;
+
+        // Wrap execution in AsyncLocalStorage tenant context
+        runWithTenant({
+            orgId,
+            userId: decoded.user_id,
+            role: decoded.role,
+            slug: decoded.org_slug || null,
+        }, () => {
+            next();
+        });
     };
 }

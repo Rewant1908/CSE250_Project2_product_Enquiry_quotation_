@@ -42,7 +42,22 @@ const VIEWS = [
     { id: 'payment-aging',   label: 'Payment Aging' },
     { id: 'monthly-pnl',     label: 'Monthly P&L' },
     { id: 'dead-stock-map',  label: 'Dead Stock Map' },
+    { id: 'tax-festival',    label: 'Tax & Festival Reports' },
 ]
+
+function downloadCsv(filename, rows) {
+    if (!rows?.length) return
+    const cols = Object.keys(rows[0])
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const csv = [cols.join(','), ...rows.map(r => cols.map(c => esc(r[c])).join(','))].join('\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    a.click()
+    URL.revokeObjectURL(url)
+}
 
 // ── Monthly P&L bar chart ───────────────────────────────────────────────────────
 function PnLBarChart({ rows }) {
@@ -150,6 +165,8 @@ export default function AnalyticsDashboard({ user }) {
     const [pnl,          setPnl]          = useState([])
     const [heatmap,      setHeatmap]      = useState([])
     const [balePerf,     setBalePerf]     = useState({ best: [], worst: [] })
+    const [taxData,      setTaxData]      = useState(null)
+    const [festivalData, setFestivalData] = useState(null)
     const [baleMode,     setBaleMode]     = useState('best')
     const [loading,      setLoading]      = useState(true)
     const [toast,        setToast]        = useState(null)
@@ -167,7 +184,7 @@ export default function AnalyticsDashboard({ user }) {
     const load = useCallback(async () => {
         setLoading(true)
         try {
-            const [trR, msR, mrR, agR, pnlR, hmR, bbR, bwR] = await Promise.all([
+            const [trR, msR, mrR, agR, pnlR, hmR, bbR, bwR, taxR, festR] = await Promise.all([
                 API.get('/analytics/top-retailers',         { headers: authHeader() }),
                 API.get('/analytics/margin-per-supplier',   { headers: authHeader() }),
                 API.get('/analytics/margin-per-retailer',   { headers: authHeader() }),
@@ -176,6 +193,8 @@ export default function AnalyticsDashboard({ user }) {
                 API.get('/analytics/dead-stock-by-location',{ headers: authHeader() }),
                 API.get('/analytics/bale-performance',      { headers: authHeader(), params: { mode: 'best',  limit: 5 } }),
                 API.get('/analytics/bale-performance',      { headers: authHeader(), params: { mode: 'worst', limit: 5 } }),
+                API.get('/analytics/tax-register',          { headers: authHeader() }),
+                API.get('/analytics/festival-forecast',     { headers: authHeader() }),
             ])
             setTopRetailers(Array.isArray(trR.data)     ? trR.data  : [])
             setMargSupplier(Array.isArray(msR.data)     ? msR.data  : [])
@@ -187,6 +206,8 @@ export default function AnalyticsDashboard({ user }) {
                 best:  Array.isArray(bbR.data?.rows) ? bbR.data.rows : [],
                 worst: Array.isArray(bwR.data?.rows) ? bwR.data.rows : [],
             })
+            setTaxData(taxR.data || null)
+            setFestivalData(festR.data || null)
         } catch (err) {
             showToast(err?.response?.data?.error || err.message || 'Failed to load analytics', 'error')
         } finally {
@@ -435,6 +456,124 @@ export default function AnalyticsDashboard({ user }) {
                     <p className="muted-copy">Slow-moving & dead inventory · locked capital per location</p>
                     <div style={{ marginTop: 12 }}><DeadStockHeatmap rows={heatmap} /></div>
                 </section>
+            )}
+
+            {/* ── Tax & Festival Reports */}
+            {view === 'tax-festival' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                    <section className="metric-grid">
+                        <KPI label="Taxable Sales"    value={money(taxData?.totals?.taxable_sales)} />
+                        <KPI label="GST / VAT Billed" value={money(taxData?.totals?.tax_collected)} />
+                        <KPI label="Gross Billed"     value={money(taxData?.totals?.total_billed)} />
+                        <KPI label="Mill Purchases"   value={money(taxData?.totals?.total_purchases)} />
+                        <KPI label="Mill Debit Notes" value={money(taxData?.totals?.total_debit_notes)} accent="warning" />
+                    </section>
+
+                    <section className="ops-grid two">
+                        <section className="card compact-panel">
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                                <h2 style={{ margin: 0 }}>Sales Tax Register ({taxData?.salesRegister?.length || 0})</h2>
+                                {taxData?.salesRegister?.length > 0 && (
+                                    <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '3px 10px' }}
+                                        onClick={() => downloadCsv('sales-tax-register.csv', taxData.salesRegister)}>
+                                        📥 Export CSV
+                                    </button>
+                                )}
+                            </div>
+                            {taxData?.salesRegister?.length ? (
+                                <div style={{ overflowX: 'auto' }}>
+                                    <table>
+                                        <thead><tr><th>Invoice #</th><th>Party / GST</th><th>Taxable</th><th>Tax</th><th>Total</th><th>Status</th></tr></thead>
+                                        <tbody>
+                                            {taxData.salesRegister.slice(0, 15).map(inv => (
+                                                <tr key={inv.invoice_id}>
+                                                    <td style={{ fontWeight: 700 }}>{inv.invoice_number}</td>
+                                                    <td style={{ fontSize: 12 }}>{inv.party_name}{inv.gst_vat_number ? ` (${inv.gst_vat_number})` : ''}</td>
+                                                    <td>{money(inv.subtotal_amount)}</td>
+                                                    <td>{money(inv.tax_amount)} ({Number(inv.tax_rate).toFixed(0)}%)</td>
+                                                    <td className="price-accent">{money(inv.total_amount)}</td>
+                                                    <td><span className="mini-pill">{inv.status}</span></td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            ) : <EmptyState msg="No formal tax invoices generated yet." />}
+                        </section>
+
+                        <section className="card compact-panel">
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                                <h2 style={{ margin: 0 }}>Purchase &amp; HSN Register</h2>
+                                {taxData?.purchaseRegister?.length > 0 && (
+                                    <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '3px 10px' }}
+                                        onClick={() => downloadCsv('purchase-bale-register.csv', taxData.purchaseRegister)}>
+                                        📥 Export Purchases CSV
+                                    </button>
+                                )}
+                            </div>
+                            {taxData?.hsnSummary?.length ? (
+                                <table>
+                                    <thead><tr><th>HSN Code</th><th>Category</th><th>Meters</th><th>Taxable Value</th></tr></thead>
+                                    <tbody>
+                                        {taxData.hsnSummary.map((h, i) => (
+                                            <tr key={i}>
+                                                <td style={{ fontFamily: 'monospace', fontWeight: 700 }}>{h.hsn_code}</td>
+                                                <td>{h.category}</td>
+                                                <td>{meters(h.meters_sold)}</td>
+                                                <td className="price-accent">{money(h.taxable_value)}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            ) : <EmptyState msg="No sales transactions for HSN summary yet." />}
+                        </section>
+                    </section>
+
+                    <section className="ops-grid two">
+                        <section className="card compact-panel">
+                            <h2>Category Reorder &amp; Supplier Lead Risk</h2>
+                            {festivalData?.categoryReadiness?.length ? (
+                                <table>
+                                    <thead><tr><th>Category</th><th>Active Thans</th><th>Remaining</th><th>Lead Delay Risk</th></tr></thead>
+                                    <tbody>
+                                        {festivalData.categoryReadiness.map(c => (
+                                            <tr key={c.category}>
+                                                <td><strong>{c.category}</strong></td>
+                                                <td>{c.active_thans}</td>
+                                                <td className={Number(c.remaining_meters) < 50 ? 'risk-text' : ''}>{meters(c.remaining_meters)}</td>
+                                                <td>
+                                                    <span className={`mini-pill ${c.supplier_delay_risk === 'high' ? 'danger' : c.supplier_delay_risk === 'medium' ? 'warning' : ''}`}>
+                                                        {c.supplier_delay_risk}
+                                                    </span>
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            ) : <EmptyState msg="No active inventory stock." />}
+                        </section>
+
+                        <section className="card compact-panel">
+                            <h2>Seasonal &amp; Festival Demand Breakdown</h2>
+                            {festivalData?.seasonalSales?.length ? (
+                                <table>
+                                    <thead><tr><th>Season</th><th>Festival</th><th>Category</th><th>Sold</th><th>Revenue</th></tr></thead>
+                                    <tbody>
+                                        {festivalData.seasonalSales.map((s, i) => (
+                                            <tr key={i}>
+                                                <td style={{ textTransform: 'capitalize' }}>{s.season}</td>
+                                                <td>{s.festival_name}</td>
+                                                <td>{s.category}</td>
+                                                <td>{meters(s.meters_sold)}</td>
+                                                <td className="price-accent">{money(s.revenue)}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            ) : <EmptyState msg="No seasonal transaction data yet." />}
+                        </section>
+                    </section>
+                </div>
             )}
 
             {/* ── Bale Performance (persistent) */}

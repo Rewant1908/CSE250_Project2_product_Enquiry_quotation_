@@ -392,7 +392,8 @@
 .kt-modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(34,23,21,0.48);
+  background: rgba(15, 23, 42, 0.56);
+  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -401,10 +402,13 @@
   animation: kt-fadein 0.15s ease;
 }
 .kt-modal {
-  background: var(--kt-surface);
-  border: 1px solid var(--kt-border);
-  border-radius: var(--kt-radius-md);
-  box-shadow: var(--kt-shadow);
+  background: var(--kt-surface, #ffffff);
+  background-color: var(--kt-surface, #ffffff);
+  opacity: 1;
+  color: var(--kt-text, #1e293b);
+  border: 1px solid var(--kt-border, #e2e8f0);
+  border-radius: var(--kt-radius-md, 10px);
+  box-shadow: var(--kt-shadow, 0 24px 64px rgba(15, 23, 42, 0.25));
   width: 100%;
   max-width: 560px;
   max-height: 85vh;
@@ -418,30 +422,32 @@
   align-items: center;
   justify-content: space-between;
   padding: 20px 24px 16px;
-  border-bottom: 1px solid var(--kt-border);
+  border-bottom: 1px solid var(--kt-border, #e2e8f0);
+  background: var(--kt-surface, #ffffff);
 }
 .kt-modal-header h3 {
   margin: 0;
   font-family: 'Playfair Display', serif;
   font-size: 20px;
   font-weight: 700;
-  color: var(--kt-primary-hover);
+  color: var(--kt-primary-hover, #5f1111);
 }
 .kt-modal-close {
   background: none;
   border: none;
   font-size: 20px;
-  color: var(--kt-text-muted);
+  color: var(--kt-text-muted, #64748b);
   cursor: pointer;
   line-height: 1;
   padding: 2px 6px;
   border-radius: 4px;
 }
 .kt-modal-close:hover { background: #f7ead7; }
-.kt-modal-body   { padding: 20px 24px; }
+.kt-modal-body   { padding: 20px 24px; background: var(--kt-surface, #ffffff); }
 .kt-modal-footer {
   padding: 16px 24px;
-  border-top: 1px solid var(--kt-border);
+  border-top: 1px solid var(--kt-border, #e2e8f0);
+  background: var(--kt-surface, #ffffff);
   display: flex;
   justify-content: flex-end;
   gap: 10px;

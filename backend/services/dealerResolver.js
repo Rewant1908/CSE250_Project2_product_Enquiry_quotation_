@@ -70,6 +70,7 @@ export async function resolveDealer(phone, db = pool) {
         const rows = await conn.query(
             `SELECT
                 u.user_id,
+                u.organization_id,
                 u.username,
                 u.full_name,
                 u.email,

@@ -43,7 +43,7 @@ export function assertMemoryScope(reqUser, scope, targetUsername, op = 'READ') {
         return { status: 401, message: 'Unauthorized: no user context on request' }
     }
 
-    const isAdmin   = reqUser.role === 'admin'
+    const isAdmin   = reqUser.role === 'admin' || reqUser.role === 'owner'
     const isSelf    = reqUser.username === targetUsername
     const isSysUser = targetUsername === 'system'  // non-user agent runs
 

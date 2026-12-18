@@ -26,8 +26,16 @@ import pool from '../db.js';
 import { checkPermission } from '../middleware/checkPermission.js';
 import logger from '../logger.js';
 import { sendQuotationNotification } from '../services/whatsappService.js';
+import { enqueue, QUEUES, JOBS } from '../queue/index.js';
+import { getOrgId } from '../tenantContext.js';
+import { ensureOrderForQuotation } from '../services/orderToCashService.js';
+import { auditFromReq } from '../services/auditService.js';
 
 const router = Router();
+
+function currentOrgId(req) {
+    return req.orgId || getOrgId(1);
+}
 
 // Valid lifecycle statuses — matches sales.MEMORY.md draft→sent→accepted/declined
 const VALID_STATUSES = ['draft', 'sent', 'accepted', 'declined'];
@@ -37,29 +45,42 @@ function normaliseStatus(s) {
 }
 
 /**
- * notifyCustomer(phone, logLabel, templateData)
- * Fires sendQuotationNotification for a phone number (strips leading + if present).
+ * dispatchNotification(to, template, logLabel)
+ * Milestone 1: queued on BullMQ (5 attempts, exponential backoff) so a Meta
+ * outage or an API restart no longer loses the message. Falls back to a
+ * fire-and-forget inline send when Redis is unavailable.
  * Non-blocking — errors are logged but never bubble up to the HTTP response.
  */
-async function notifyCustomer(phone, logLabel, templateData = null) {
+function dispatchNotification(to, template, logLabel, orgId = getOrgId(1)) {
+    enqueue(QUEUES.WHATSAPP, JOBS.NOTIFY_QUOTATION, { to, template, logLabel, orgId })
+        .then((queued) => {
+            if (queued) {
+                logger.info({ to, orgId }, `[quotations] WhatsApp notification queued (${logLabel})`);
+                return;
+            }
+            return sendQuotationNotification(to, template, orgId)
+                .then(() => logger.info({ to, orgId }, `[quotations] WhatsApp notification sent (${logLabel})`));
+        })
+        .catch(err => logger.warn({ err, to }, `[quotations] WhatsApp notification failed (${logLabel}) — non-critical`));
+}
+
+/**
+ * notifyCustomer(phone, logLabel, templateData)
+ * Sends a quotation notification for a phone number (strips leading + if present).
+ */
+async function notifyCustomer(phone, logLabel, templateData = null, orgId = getOrgId(1)) {
     if (!phone) return;
     // Normalise: remove +, spaces, dashes
     const to = String(phone).replace(/[\s\-+]/g, '');
     const template = templateData ? buildQuotationTemplatePayload(templateData) : {}
-
-    sendQuotationNotification(to, template)
-        .then(() => logger.info({ to }, `[quotations] WhatsApp notification sent (${logLabel})`))
-        .catch(err => logger.warn({ err, to }, `[quotations] WhatsApp notification failed (${logLabel}) — non-critical`));
+    dispatchNotification(to, template, logLabel, orgId);
 }
 
-async function notifyDealer(phone, logLabel, templateName, templateData) {
+async function notifyDealer(phone, logLabel, templateName, templateData, orgId = getOrgId(1)) {
     if (!phone) return;
     const to = String(phone).replace(/[\s\-+]/g, '');
     const template = buildDealerQuoteTemplatePayload(templateName, templateData);
-
-    sendQuotationNotification(to, template)
-        .then(() => logger.info({ to }, `[quotations] Dealer WhatsApp notification sent (${logLabel})`))
-        .catch(err => logger.warn({ err, to }, `[quotations] Dealer WhatsApp notification failed (${logLabel}) — non-critical`));
+    dispatchNotification(to, template, `dealer ${logLabel}`, orgId);
 }
 
 function buildQuotationTemplateData({ customer_name, quotation_number, total_amount }) {
@@ -104,8 +125,8 @@ async function getDealerNotificationTarget(conn, userId) {
         const [dealer] = await conn.query(
             `SELECT
                 u.user_id,
-                COALESCE(u.full_name, u.username, r.shop_name, 'Dealer') AS dealer_name,
-                COALESCE(u.whatsapp_phone, u.contact_phone, r.phone_number) AS dealer_phone
+                COALESCE(u.username, r.shop_name, 'Dealer') AS dealer_name,
+                r.phone AS dealer_phone
              FROM users u
              LEFT JOIN retailers r
                     ON r.assigned_user_id = u.user_id
@@ -127,27 +148,43 @@ const QN_EXPR = `COALESCE(q.quotation_number,
     CONCAT('KTQ-', YEAR(q.created_at), '-', LPAD(q.quotation_id, 6, '0')))
     AS quotation_number`;
 
-// ── GET /api/quotations ───────────────────────────────────────────────────────
+/// ── GET /api/quotations ───────────────────────────────────────────────────────
 router.get('/', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
-        const rows = req.user.role === 'admin'
+        const isPrivileged = req.user.role === 'admin' || req.user.role === 'owner';
+        const rows = isPrivileged
             ? await conn.query(`
                 SELECT q.quotation_id, ${QN_EXPR},
                        q.user_id, c.customer_name, c.contact_phone,
-                       q.total_amount, q.status, q.decline_reason, q.created_at
+                       q.total_amount, q.status, q.decline_reason, q.created_at,
+                       o.order_id, o.order_number, o.status AS order_status, o.expected_dispatch,
+                       d.dispatch_id, d.delivery_status, d.transporter_name, d.lr_number, d.vehicle_number, d.tracking_number,
+                       inv.invoice_id, inv.invoice_number, inv.status AS invoice_status,
+                       inv.total_amount AS invoice_total, inv.amount_paid AS invoice_paid
                 FROM quotations q
-                LEFT JOIN customers c ON c.customer_id = q.customer_id
-                ORDER BY q.created_at DESC`)
+                LEFT JOIN customers c  ON c.customer_id  = q.customer_id  AND c.organization_id = q.organization_id
+                LEFT JOIN orders o     ON o.quotation_id = q.quotation_id AND o.organization_id = q.organization_id
+                LEFT JOIN dispatches d ON d.order_id     = o.order_id     AND d.organization_id = q.organization_id
+                LEFT JOIN invoices inv ON inv.order_id   = o.order_id     AND inv.organization_id = q.organization_id
+                WHERE q.organization_id = ?
+                ORDER BY q.created_at DESC`, [orgId])
             : await conn.query(`
                 SELECT q.quotation_id, ${QN_EXPR},
                        q.user_id, c.customer_name, c.contact_phone,
-                       q.total_amount, q.status, q.decline_reason, q.created_at
+                       q.total_amount, q.status, q.decline_reason, q.created_at,
+                       o.order_id, o.order_number, o.status AS order_status,
+                       d.delivery_status, d.transporter_name, d.lr_number, d.vehicle_number,
+                       inv.invoice_id, inv.invoice_number, inv.status AS invoice_status
                 FROM quotations q
-                LEFT JOIN customers c ON c.customer_id = q.customer_id
-                WHERE q.user_id = ?
-                ORDER BY q.created_at DESC`, [req.user.user_id]);
+                LEFT JOIN customers c  ON c.customer_id  = q.customer_id  AND c.organization_id = q.organization_id
+                LEFT JOIN orders o     ON o.quotation_id = q.quotation_id AND o.organization_id = q.organization_id
+                LEFT JOIN dispatches d ON d.order_id     = o.order_id     AND d.organization_id = q.organization_id
+                LEFT JOIN invoices inv ON inv.order_id   = o.order_id     AND inv.organization_id = q.organization_id
+                WHERE q.organization_id = ? AND q.user_id = ?
+                ORDER BY q.created_at DESC`, [orgId, req.user.user_id]);
 
         res.json(rows.map(r => ({ ...r, status: normaliseStatus(r.status) })));
     } catch (err) {
@@ -160,6 +197,7 @@ router.get('/', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
 router.get('/:id', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const [quotation] = await conn.query(`
             SELECT q.quotation_id, ${QN_EXPR},
@@ -167,8 +205,8 @@ router.get('/:id', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
                    c.customer_name, c.contact_phone,
                    q.total_amount, q.status, q.decline_reason, q.created_at
             FROM quotations q
-            LEFT JOIN customers c ON c.customer_id = q.customer_id
-            WHERE q.quotation_id = ?`, [req.params.id]);
+            LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
+            WHERE q.quotation_id = ? AND q.organization_id = ?`, [req.params.id, orgId]);
 
         if (!quotation) return res.status(404).json({ error: 'Quotation not found' });
 
@@ -177,13 +215,14 @@ router.get('/:id', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
                    COALESCE(p.product_name, 'Unknown Product') AS product_name,
                    COALESCE(t.than_code, '')                   AS than_code,
                    COALESCE(t.fabric_type, '')                 AS fabric_type,
+                   t.shade_lot, t.width_inches,
                    qi.quantity, qi.unit_price_at_time,
                    (qi.quantity * qi.unit_price_at_time)       AS line_total
             FROM quotation_items qi
-            LEFT JOIN products p ON p.product_id = qi.product_id
-            LEFT JOIN thans    t ON t.than_id    = qi.than_id
-            WHERE qi.quotation_id = ?
-            ORDER BY qi.item_id`, [req.params.id]);
+            LEFT JOIN products p ON p.product_id = qi.product_id AND p.organization_id = qi.organization_id
+            LEFT JOIN thans    t ON t.than_id    = qi.than_id AND t.organization_id = qi.organization_id
+            WHERE qi.quotation_id = ? AND qi.organization_id = ?
+            ORDER BY qi.item_id`, [req.params.id, orgId]);
 
         res.json({ ...quotation, status: normaliseStatus(quotation.status), items });
     } catch (err) {
@@ -202,21 +241,22 @@ router.post('/', checkPermission('CREATE_QUOTATION'), async (req, res) => {
 
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         await conn.beginTransaction();
 
-        // Upsert customer
+        // Upsert customer within tenant
         let [customer] = await conn.query(
-            'SELECT customer_id FROM customers WHERE customer_name = ?',
-            [customer_name.trim()]
+            'SELECT customer_id FROM customers WHERE customer_name = ? AND organization_id = ?',
+            [customer_name.trim(), orgId]
         );
         let customer_id;
         if (customer) {
             customer_id = customer.customer_id;
         } else {
             const r = await conn.query(
-                'INSERT INTO customers (customer_name, contact_phone) VALUES (?, ?)',
-                [customer_name.trim(), contact_phone?.trim() || null]
+                'INSERT INTO customers (organization_id, customer_name, contact_phone) VALUES (?, ?, ?)',
+                [orgId, customer_name.trim(), contact_phone?.trim() || null]
             );
             customer_id = Number(r.insertId);
         }
@@ -227,9 +267,9 @@ router.post('/', checkPermission('CREATE_QUOTATION'), async (req, res) => {
 
         // Insert with status 'draft' (lifecycle start per sales.MEMORY.md)
         const result = await conn.query(
-            `INSERT INTO quotations (customer_id, user_id, status, total_amount)
-             VALUES (?, ?, 'draft', ?)`,
-            [customer_id, req.user.user_id, total_amount]
+            `INSERT INTO quotations (organization_id, customer_id, user_id, status, total_amount)
+             VALUES (?, ?, ?, 'draft', ?)`,
+            [orgId, customer_id, req.user.user_id, total_amount]
         );
         const quotation_id = Number(result.insertId);
 
@@ -237,16 +277,17 @@ router.post('/', checkPermission('CREATE_QUOTATION'), async (req, res) => {
         const year = new Date().getFullYear();
         const quotation_number = `KTQ-${year}-${String(quotation_id).padStart(6, '0')}`;
         await conn.query(
-            'UPDATE quotations SET quotation_number = ? WHERE quotation_id = ?',
-            [quotation_number, quotation_id]
+            'UPDATE quotations SET quotation_number = ? WHERE quotation_id = ? AND organization_id = ?',
+            [quotation_number, quotation_id, orgId]
         );
 
         for (const item of items) {
             await conn.query(
                 `INSERT INTO quotation_items
-                    (quotation_id, product_id, than_id, quantity, unit_price_at_time)
-                 VALUES (?, ?, ?, ?, ?)`,
+                    (organization_id, quotation_id, product_id, than_id, quantity, unit_price_at_time)
+                 VALUES (?, ?, ?, ?, ?, ?)`,
                 [
+                    orgId,
                     quotation_id,
                     item.product_id || null,
                     item.than_id    || null,
@@ -303,27 +344,44 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
     }
     let conn;
     try {
+        const orgId = currentOrgId(req);
         conn = await pool.getConnection();
-        await conn.query(
+        const updateResult = await conn.query(
             `UPDATE quotations SET status = ?, decline_reason = ?, updated_at = NOW()
-             WHERE quotation_id = ?`,
-            [status, decline_reason, req.params.id]
+             WHERE quotation_id = ? AND organization_id = ?`,
+            [status, decline_reason, req.params.id, orgId]
         );
+        if (Number(updateResult.affectedRows) === 0) {
+            return res.status(404).json({ error: 'Quotation not found or access denied' });
+        }
+
+        auditFromReq(req, {
+            action: `quotation.status.${status}`,
+            resourceType: 'quotation',
+            resourceId: req.params.id,
+            details: { status, decline_reason },
+        });
+
+        let createdOrder = null;
+        if (status === 'accepted') {
+            const { order } = await ensureOrderForQuotation(conn, orgId, Number(req.params.id));
+            createdOrder = order;
+        }
 
         if (status === 'sent' || status === 'accepted') {
             const [row] = await conn.query(
                 `SELECT q.user_id, c.contact_phone
                  FROM quotations q
-                 LEFT JOIN customers c ON c.customer_id = q.customer_id
-                 WHERE q.quotation_id = ?`,
-                [req.params.id]
+                 LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
+                 WHERE q.quotation_id = ? AND q.organization_id = ?`,
+                [req.params.id, orgId]
             );
             const [quotationMeta] = await conn.query(
                 `SELECT ${QN_EXPR}, q.total_amount, c.customer_name
                  FROM quotations q
-                 LEFT JOIN customers c ON c.customer_id = q.customer_id
-                 WHERE q.quotation_id = ?`,
-                [req.params.id]
+                 LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
+                 WHERE q.quotation_id = ? AND q.organization_id = ?`,
+                [req.params.id, orgId]
             );
 
             const templateData = buildQuotationTemplateData({
@@ -334,7 +392,7 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
 
             // ── WhatsApp: notify customer when salesperson marks quotation as 'sent' ──
             if (status === 'sent') {
-                notifyCustomer(row?.contact_phone, `PATCH status=sent quotation_id=${req.params.id}`, templateData);
+                notifyCustomer(row?.contact_phone, `PATCH status=sent quotation_id=${req.params.id}`, templateData, orgId);
             }
 
             // ── WhatsApp: notify dealer when admin accepts/approves quotation ──
@@ -348,12 +406,13 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
                         dealer_name: dealer?.dealer_name || templateData.customer_name,
                         quotation_number: templateData.quotation_number,
                         total_amount: templateData.total_amount,
-                    }
+                    },
+                    orgId
                 );
             }
         }
 
-        res.json({ success: true, status });
+        res.json({ success: true, status, order: createdOrder });
     } catch (err) {
         logger.error({ err }, '[quotations] PATCH /:id/status');
         res.status(500).json({ success: false, error: err.message });

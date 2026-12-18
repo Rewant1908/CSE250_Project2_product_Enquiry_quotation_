@@ -19,9 +19,11 @@
 
 import pool   from '../db.js'
 import logger from '../logger.js'
+import { getOrgId } from '../tenantContext.js'
 
 // ── Dashboard Summary ──────────────────────────────────────────────────────────
-export async function getDashboardSummary(dealerId) {
+export async function getDashboardSummary(dealerId, explicitOrgId) {
+    const orgId = explicitOrgId || getOrgId(1);
     let conn
     try {
         conn = await pool.getConnection()
@@ -31,16 +33,16 @@ export async function getDashboardSummary(dealerId) {
                 COUNT(*)                    AS pending_quotations,
                 COALESCE(SUM(total_amount), 0) AS pending_value
              FROM quotations
-             WHERE user_id = ? AND status IN ('draft','sent')`,
-            [dealerId]
+             WHERE user_id = ? AND organization_id = ? AND status IN ('draft','sent')`,
+            [dealerId, orgId]
         )
 
         const [rxRow] = await conn.query(
             `SELECT COALESCE(SUM(t.amount_due), 0) AS total_outstanding
              FROM transactions t
-             JOIN retailers r ON r.retailer_id = t.retailer_id
-             WHERE r.assigned_user_id = ? AND t.amount_due > 0`,
-            [dealerId]
+             JOIN retailers r ON r.retailer_id = t.retailer_id AND r.organization_id = t.organization_id
+             WHERE r.assigned_user_id = ? AND r.organization_id = ? AND t.amount_due > 0`,
+            [dealerId, orgId]
         )
 
         const [stockRow] = await conn.query(
@@ -48,14 +50,16 @@ export async function getDashboardSummary(dealerId) {
              FROM thans
              WHERE movement_speed IN ('slow','dead')
                AND remaining_stock > 0
-               AND status = 'active'`
+               AND organization_id = ?
+               AND status = 'active'`,
+            [orgId]
         )
 
         const [lastRow] = await conn.query(
             `SELECT MAX(updated_at) AS last_activity
              FROM quotations
-             WHERE user_id = ? AND status = 'accepted'`,
-            [dealerId]
+             WHERE user_id = ? AND organization_id = ? AND status = 'accepted'`,
+            [dealerId, orgId]
         )
 
         return {
@@ -71,7 +75,8 @@ export async function getDashboardSummary(dealerId) {
 }
 
 // ── My Quotations ──────────────────────────────────────────────────────────────
-export async function getMyQuotations(dealerId, limit = 5) {
+export async function getMyQuotations(dealerId, limit = 5, explicitOrgId) {
+    const orgId = explicitOrgId || getOrgId(1);
     let conn
     try {
         conn = await pool.getConnection()
@@ -85,11 +90,11 @@ export async function getMyQuotations(dealerId, limit = 5) {
                 q.status,
                 q.created_at
              FROM quotations q
-             LEFT JOIN customers c ON c.customer_id = q.customer_id
-             WHERE q.user_id = ?
+             LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
+             WHERE q.user_id = ? AND q.organization_id = ?
              ORDER BY q.created_at DESC
              LIMIT ?`,
-            [dealerId, Number(limit)]
+            [dealerId, orgId, Number(limit)]
         )
     } finally {
         if (conn) conn.release()
@@ -97,7 +102,8 @@ export async function getMyQuotations(dealerId, limit = 5) {
 }
 
 // ── Pending Orders ─────────────────────────────────────────────────────────────
-export async function getPendingOrders(dealerId) {
+export async function getPendingOrders(dealerId, explicitOrgId) {
+    const orgId = explicitOrgId || getOrgId(1);
     let conn
     try {
         conn = await pool.getConnection()
@@ -112,10 +118,10 @@ export async function getPendingOrders(dealerId) {
                 q.created_at,
                 DATEDIFF(NOW(), q.created_at) AS days_open
              FROM quotations q
-             LEFT JOIN customers c ON c.customer_id = q.customer_id
-             WHERE q.user_id = ? AND q.status IN ('draft','sent')
+             LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
+             WHERE q.user_id = ? AND q.organization_id = ? AND q.status IN ('draft','sent')
              ORDER BY q.created_at ASC`,
-            [dealerId]
+            [dealerId, orgId]
         )
     } finally {
         if (conn) conn.release()
@@ -123,15 +129,16 @@ export async function getPendingOrders(dealerId) {
 }
 
 // ── Receivables Ageing ─────────────────────────────────────────────────────────
-export async function getReceivablesAgeing(dealerId) {
+export async function getReceivablesAgeing(dealerId, explicitOrgId) {
+    const orgId = explicitOrgId || getOrgId(1);
     let conn
     try {
         conn = await pool.getConnection()
         const rows = await conn.query(
             `SELECT
-                r.retailer_name,
+                r.shop_name AS retailer_name,
                 t.transaction_date,
-                t.amount_due,
+                t.price * t.quantity - COALESCE(t.discount, 0) AS amount_due,
                 DATEDIFF(NOW(), t.transaction_date) AS days_outstanding,
                 CASE
                     WHEN DATEDIFF(NOW(), t.transaction_date) <= 30 THEN 'current'
@@ -140,10 +147,10 @@ export async function getReceivablesAgeing(dealerId) {
                     ELSE 'overdue_90'
                 END AS bucket
              FROM transactions t
-             JOIN retailers r ON r.retailer_id = t.retailer_id
-             WHERE r.assigned_user_id = ? AND t.amount_due > 0
+             JOIN retailers r ON r.retailer_id = t.retailer_id AND r.organization_id = t.organization_id
+             WHERE r.assigned_user_id = ? AND t.organization_id = ? AND t.payment_status IN ('unpaid', 'partial')
              ORDER BY t.transaction_date ASC`,
-            [dealerId]
+            [dealerId, orgId]
         )
 
         const buckets = { current: 0, overdue_30: 0, overdue_60: 0, overdue_90: 0 }
@@ -170,13 +177,14 @@ export async function getReceivablesAgeing(dealerId) {
 }
 
 // ── Dispatch Status ────────────────────────────────────────────────────────────
-export async function getDispatchStatus(dealerId, ref = null) {
+export async function getDispatchStatus(dealerId, ref = null, explicitOrgId) {
+    const orgId = explicitOrgId || getOrgId(1);
     let conn
     try {
         conn = await pool.getConnection()
 
-        const clauses = ['q.user_id = ?', "q.status IN ('sent','accepted')"]
-        const params  = [dealerId]
+        const clauses = ['q.user_id = ?', 'q.organization_id = ?', "q.status IN ('sent','accepted')"]
+        const params  = [dealerId, orgId]
 
         if (ref) {
             clauses.push('q.quotation_number = ?')
@@ -194,7 +202,7 @@ export async function getDispatchStatus(dealerId, ref = null) {
                 q.created_at,
                 q.updated_at
              FROM quotations q
-             LEFT JOIN customers c ON c.customer_id = q.customer_id
+             LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
              WHERE ${clauses.join(' AND ')}
              ORDER BY q.updated_at DESC
              LIMIT 10`,
@@ -206,7 +214,8 @@ export async function getDispatchStatus(dealerId, ref = null) {
 }
 
 // ── Aging Stock Offers ─────────────────────────────────────────────────────────
-export async function getAgingStockOffers(limit = 8) {
+export async function getAgingStockOffers(limit = 8, explicitOrgId) {
+    const orgId = explicitOrgId || getOrgId(1);
     let conn
     try {
         conn = await pool.getConnection()
@@ -225,15 +234,16 @@ export async function getAgingStockOffers(limit = 8) {
                 p.category,
                 DATEDIFF(NOW(), t.updated_at) AS days_since_movement
              FROM thans t
-             LEFT JOIN products p ON p.product_id = t.product_id
+             LEFT JOIN products p ON p.product_id = t.product_id AND p.organization_id = t.organization_id
              WHERE t.movement_speed IN ('slow','dead')
                AND t.remaining_stock > 0
+               AND t.organization_id = ?
                AND t.status = 'active'
              ORDER BY
                 CASE t.movement_speed WHEN 'dead' THEN 0 ELSE 1 END,
                 days_since_movement DESC
              LIMIT ?`,
-            [Number(limit)]
+            [orgId, Number(limit)]
         )
     } finally {
         if (conn) conn.release()

@@ -31,6 +31,9 @@ export default function DeadStockAnalytics({ user }) {
     const [sortDir,     setSortDir]     = useState('desc')
     const [search,      setSearch]      = useState('')
     const [page,        setPage]        = useState(1)
+    const [selectedIds, setSelectedIds] = useState([])
+    const [discountPct, setDiscountPct] = useState('15')
+    const [markingDown, setMarkingDown] = useState(false)
     const PAGE_SIZE = 10
 
     const authHeader = useCallback(
@@ -129,6 +132,35 @@ export default function DeadStockAnalytics({ user }) {
         if (sortKey === key) setSortDir(d => d === 'desc' ? 'asc' : 'desc')
         else { setSortKey(key); setSortDir('desc') }
         setPage(1)
+    }
+
+    const toggleSelect = (thanId) => {
+        setSelectedIds(prev => prev.includes(thanId) ? prev.filter(id => id !== thanId) : [...prev, thanId])
+    }
+
+    const selectAllDead = () => {
+        const deadIds = filtered.filter(r => r.movement_speed === 'dead').map(r => r.than_id)
+        setSelectedIds(deadIds)
+    }
+
+    const applyClearanceMarkdown = async () => {
+        if (!selectedIds.length) return showToast('Select at least one than to mark down.', 'error')
+        const pct = Number(discountPct)
+        if (!pct || pct <= 0 || pct >= 90) return showToast('Enter discount between 1% and 89%.', 'error')
+        setMarkingDown(true)
+        try {
+            const res = await API.post('/operations/thans/clearance', {
+                than_ids: selectedIds,
+                discount_pct: pct,
+            }, { headers: authHeader() })
+            showToast(`Applied ${pct}% clearance markdown to ${res.data.updated} than(s)!`, 'success')
+            setSelectedIds([])
+            load()
+        } catch (err) {
+            showToast(err?.response?.data?.error || 'Markdown failed', 'error')
+        } finally {
+            setMarkingDown(false)
+        }
     }
 
     // ── Category dead-stock breakdown ─────────────────────────────────────────
@@ -320,18 +352,44 @@ export default function DeadStockAnalytics({ user }) {
                     </div>
                 </div>
 
+                {/* Liquidation / Clearance Toolbar */}
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 12, padding: '10px 12px', background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 8 }}>
+                    <span style={{ fontSize: 12, fontWeight: 700, color: '#9a3412' }}>
+                        🏷 Clearance Liquidation ({selectedIds.length} selected)
+                    </span>
+                    <button type="button" className="btn btn-secondary" style={{ fontSize: 11, padding: '3px 9px' }} onClick={selectAllDead}>
+                        Select All Dead
+                    </button>
+                    {selectedIds.length > 0 && (
+                        <button type="button" className="btn btn-secondary" style={{ fontSize: 11, padding: '3px 9px' }} onClick={() => setSelectedIds([])}>
+                            Clear
+                        </button>
+                    )}
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginLeft: 'auto' }}>
+                        <label style={{ fontSize: 12 }}>Discount %:</label>
+                        <input type="number" min="1" max="89" className="input" style={{ width: 70, padding: '3px 6px' }}
+                            value={discountPct} onChange={e => setDiscountPct(e.target.value)} />
+                        <button type="button" className="btn btn-primary" style={{ fontSize: 12, padding: '4px 12px' }}
+                            disabled={markingDown || selectedIds.length === 0} onClick={applyClearanceMarkdown}>
+                            {markingDown ? 'Updating…' : 'Apply Markdown'}
+                        </button>
+                    </div>
+                </div>
+
                 {/* Table */}
                 {pageItems.length ? (
                     <div className="table-wrap" style={{ marginTop: 16 }}>
                         <table>
                             <thead>
                                 <tr>
+                                    <th style={{ width: 30 }}></th>
                                     <th>Than Code</th>
                                     <th>Fabric</th>
                                     <th
                                         style={{ cursor: 'pointer' }}
                                         onClick={() => toggleSort('stock')}
                                     >Stock{sortArrow('stock')}</th>
+                                    <th>Selling Rate</th>
                                     <th
                                         style={{ cursor: 'pointer' }}
                                         onClick={() => toggleSort('cost')}
@@ -350,9 +408,26 @@ export default function DeadStockAnalytics({ user }) {
                             <tbody>
                                 {pageItems.map(row => (
                                     <tr key={row.than_id}>
-                                        <td style={{ fontWeight: 700 }}>{row.than_code}</td>
+                                        <td>
+                                            <input type="checkbox" checked={selectedIds.includes(row.than_id)}
+                                                onChange={() => toggleSelect(row.than_id)} />
+                                        </td>
+                                        <td style={{ fontWeight: 700 }}>
+                                            {row.than_code}
+                                            {row.is_clearance === 1 && (
+                                                <span style={{ marginLeft: 5, background: '#fee2e2', color: '#991b1b', fontSize: 10, padding: '1px 6px', borderRadius: 6, fontWeight: 700 }}>Clearance</span>
+                                            )}
+                                        </td>
                                         <td>{[row.color, row.design, row.fabric_type].filter(Boolean).join(' / ')}</td>
                                         <td>{meters(row.remaining_stock)}</td>
+                                        <td style={{ fontSize: 12 }}>
+                                            <strong>NPR {Number(row.selling_price).toFixed(2)}</strong>
+                                            {row.original_selling_price && Number(row.original_selling_price) > Number(row.selling_price) && (
+                                                <div style={{ textDecoration: 'line-through', color: '#94a3b8', fontSize: 11 }}>
+                                                    NPR {Number(row.original_selling_price).toFixed(2)}
+                                                </div>
+                                            )}
+                                        </td>
                                         <td className="price-accent">{money(row.cost_value)}</td>
                                         <td>{row.warehouse_location || '—'}</td>
                                         <td><span className={speedPillClass(row.movement_speed)}>

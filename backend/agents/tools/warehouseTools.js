@@ -7,12 +7,15 @@
 //   STATUS values: 'active' | 'sold'  (NOT 'sold_out', NOT 'cancelled')
 //   NO: than_name, total_quantity, purchase_price_per_unit, sale_price_per_unit
 
+import { getOrgId } from '../../tenantContext.js'
+
 export const warehouseTools = [
   {
     name: 'get_warehouse_summary',
     description: 'Get total thans, total stock meters, and movement breakdown.',
     parameters: { type: 'object', properties: {}, required: [] },
     execute: async (_args, db) => {
+      const orgId = getOrgId(1)
       const rows = await db.query(
         `SELECT COUNT(*)                                            AS total_thans,
                 SUM(remaining_stock)                               AS total_meters,
@@ -20,7 +23,9 @@ export const warehouseTools = [
                 SUM(CASE WHEN movement_speed = 'dead' THEN 1 ELSE 0 END) AS dead_stock_thans,
                 SUM(CASE WHEN movement_speed = 'fast' THEN 1 ELSE 0 END) AS fast_moving,
                 SUM(CASE WHEN movement_speed = 'slow' THEN 1 ELSE 0 END) AS slow_moving
-         FROM thans`
+         FROM thans
+         WHERE organization_id = ?`,
+        [orgId]
       )
       return { warehouse_summary: rows[0] }
     }
@@ -40,13 +45,15 @@ export const warehouseTools = [
       warehouse_location: { type: 'string', description: 'Optional warehouse location.' }
     }, required: ['product_id', 'fabric_type', 'color', 'total_meters', 'cost_per_meter', 'selling_price'] },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const result = await db.query(
         `INSERT INTO thans
-           (product_id, fabric_type, color, design,
+           (organization_id, product_id, fabric_type, color, design,
             remaining_stock, cost_per_meter, selling_price,
             status, movement_speed, warehouse_location, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'new', ?, NOW())`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 'new', ?, NOW())`,
         [
+          orgId,
           args.product_id, args.fabric_type, args.color,
           args.design || null, args.total_meters,
           args.cost_per_meter, args.selling_price,
@@ -55,9 +62,9 @@ export const warehouseTools = [
       )
       const than_id = Number(result.insertId)
       await db.query(
-        `INSERT INTO inventory_movements (than_id, movement_type, quantity, notes, movement_date)
-         VALUES (?, 'IN', ?, 'Bale intake via AI agent', NOW())`,
-        [than_id, args.total_meters]
+        `INSERT INTO inventory_movements (organization_id, than_id, movement_type, quantity, notes, movement_date)
+         VALUES (?, ?, 'IN', ?, 'Bale intake via AI agent', NOW())`,
+        [orgId, than_id, args.total_meters]
       )
       return {
         success: true,
@@ -74,6 +81,7 @@ export const warehouseTools = [
       limit: { type: 'number', description: 'Max results. Default 15.' }
     }, required: [] },
     execute: async (args, db) => {
+      const orgId = getOrgId(1)
       const limit = args.limit ?? 15
       const rows = await db.query(
         `SELECT t.than_id, t.fabric_type, t.color, t.design,
@@ -82,7 +90,8 @@ export const warehouseTools = [
                 p.product_name, p.category
          FROM thans t
          JOIN products p ON p.product_id = t.product_id
-         ORDER BY t.updated_at DESC LIMIT ?`, [limit]
+         WHERE t.organization_id = ?
+         ORDER BY t.updated_at DESC LIMIT ?`, [orgId, limit]
       )
       return { recent_intakes: rows, count: rows.length }
     }

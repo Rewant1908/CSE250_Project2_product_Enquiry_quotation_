@@ -17,9 +17,10 @@ import { buildDealerTools }    from '../agents/tools/dealerTools.js'
 import { readMemory, writeMemorySnapshot, appendMemory, listMemoryFiles } from '../agents/runner/agentMemory.js'
 import { checkPermission }     from '../middleware/checkPermission.js'
 import { scopeGuardMiddleware } from '../middleware/scopeGuard.js'
+import { consumeAiQuota }       from '../services/usageMeterService.js'
 import {
   getHistory,
-  appendToSession,
+  appendMessages,
   clearSession,
   sessionInfo,
 }                              from '../agents/runner/sessionStore.js'
@@ -62,12 +63,22 @@ router.post('/chat', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
   const { session: sessionId, agent = 'coordinator', message, query, history = [] } = req.body
   const text = (message || query || '').trim()
   if (!text) return res.status(400).json({ error: 'message is required' })
-  const isAdmin = req.user?.role === 'admin'
+  const isAdmin = req.user?.role === 'admin' || req.user?.role === 'owner'
   const allowedForDealer = new Set(['dealer', 'inventory', 'retailer', 'quotation-summary'])
   const requestedAgent = (!isAdmin && agent === 'coordinator') ? 'dealer' : agent
 
   if (!isAdmin && !allowedForDealer.has(requestedAgent)) {
     return res.status(403).json({ error: `Forbidden: agent '${requestedAgent}' is not allowed for your role` })
+  }
+
+  const quota = await consumeAiQuota(req.orgId || req.user?.organization_id || 1, pool).catch(() => ({ allowed: true }))
+  if (!quota.allowed) {
+    return res.status(quota.statusCode || 429).json({
+      error: quota.reason || 'Monthly AI quota exceeded',
+      code: 'AI_QUOTA_EXCEEDED',
+      used: quota.used,
+      limit: quota.limit,
+    })
   }
 
   // SSE headers
@@ -83,7 +94,7 @@ router.post('/chat', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
   const sid = sessionId || randomUUID()
 
   try {
-    const storedHistory = getHistory(sid)
+    const storedHistory = await getHistory(sid, req.user.user_id)
     const fullHistory   = history.length > 0 ? history : storedHistory
     let   finalResponse
 
@@ -97,16 +108,17 @@ router.post('/chat', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
       })
     } else {
       const tools = requestedAgent === 'dealer'
-        ? buildDealerTools(req.user.user_id)
+        ? buildDealerTools(req.user.user_id, req.orgId || req.user.organization_id)
         : AGENT_TOOL_REGISTRY[requestedAgent]
       if (!tools) { emit('error', { message: `Unknown agent: ${requestedAgent}` }); return res.end() }
 
       let systemPrompt = ''
       if (requestedAgent === 'dealer') {
         systemPrompt = [
-          'You are the KT Impex dealer assistant.',
-          'Only use tools provided to answer this dealer user.',
-          'Never return another dealer\'s data.',
+          'You are the Textile ERP Dealer Assistant.',
+          'You can look up stock rolls (with shade lots, widths, bale/cut-piece pricing, and clearance offers),',
+          'check KPIs & credit exposure, inspect tax invoices, receivables & Bilty/LR dispatches, and create draft quotations.',
+          'Only use tools provided to answer this dealer user. Never return another dealer\'s data or supplier cost margins.',
           'Keep replies concise, plain text, and action-oriented.',
         ].join(' ')
       } else {
@@ -129,8 +141,10 @@ router.post('/chat', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
       })
     }
 
-    appendToSession(sid, 'user',      text)
-    appendToSession(sid, 'assistant', finalResponse)
+    await appendMessages(sid, req.user.user_id, [
+      { role: 'user',      content: text },
+      { role: 'assistant', content: finalResponse },
+    ], requestedAgent)
 
     emit('done', { response: finalResponse, sessionId: sid })
     res.end()
@@ -144,14 +158,14 @@ router.post('/chat', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // DELETE /api/agents/session/:sessionId
 // ─────────────────────────────────────────────────────────────────────────────
-router.delete('/session/:sessionId', checkPermission('VIEW_OPERATIONS'), (req, res) => {
-  clearSession(req.params.sessionId)
+router.delete('/session/:sessionId', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
+  await clearSession(req.params.sessionId, req.user.user_id)
   res.json({ ok: true, cleared: req.params.sessionId })
 })
 
 // GET /api/agents/session/:sessionId
-router.get('/session/:sessionId', checkPermission('VIEW_OPERATIONS'), (req, res) => {
-  const info = sessionInfo(req.params.sessionId)
+router.get('/session/:sessionId', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
+  const info = await sessionInfo(req.params.sessionId, req.user.user_id)
   if (!info) return res.status(404).json({ error: 'Session not found' })
   res.json(info)
 })
@@ -214,14 +228,16 @@ router.post('/spawn', checkPermission('USE_AGENTS'), async (req, res) => {
     const db          = req.app.locals.db || pool
     const liveContext = db ? await buildLiveContext(targetAgent, db) : ''
     const merged      = [liveContext, context || ''].filter(Boolean).join('\n\n---\n\n')
-    const history     = sessionId ? getHistory(sessionId) : []
+    const history     = sessionId ? await getHistory(sessionId, req.user.user_id) : []
     const result = await spawnAgent({
       callerAgentName: callerAgent || null, targetAgentName: targetAgent,
       query, context: merged, username: req.user.username, history,
     })
     if (sessionId) {
-      appendToSession(sessionId, 'user',      query)
-      appendToSession(sessionId, 'assistant', result.fullResponse)
+      await appendMessages(sessionId, req.user.user_id, [
+        { role: 'user',      content: query },
+        { role: 'assistant', content: result.fullResponse },
+      ], targetAgent)
     }
     res.json({
       caller: callerAgent || 'direct', agent: result.agentName,

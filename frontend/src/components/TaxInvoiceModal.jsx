@@ -19,6 +19,13 @@ export default function TaxInvoiceModal({ invoiceId, onClose, onPaid, endpointPr
     const [payMode, setPayMode] = useState('bank')
     const [payRef, setPayRef]   = useState('')
     const [paying, setPaying]   = useState(false)
+    const [showCn, setShowCn]   = useState(false)
+    const [cnThanId, setCnThanId] = useState('')
+    const [cnQty, setCnQty]     = useState('')
+    const [cnRate, setCnRate]   = useState('')
+    const [cnReason, setCnReason] = useState('')
+    const [cnRestock, setCnRestock] = useState(true)
+    const [cnSaving, setCnSaving] = useState(false)
 
     const load = useCallback(async () => {
         if (!invoiceId) return
@@ -54,6 +61,28 @@ export default function TaxInvoiceModal({ invoiceId, onClose, onPaid, endpointPr
             setError(err?.response?.data?.error || 'Payment failed')
         } finally {
             setPaying(false)
+        }
+    }
+
+    const handleCreditNote = async (e) => {
+        e.preventDefault()
+        if (!cnQty || Number(cnQty) <= 0 || !cnReason.trim()) return
+        setCnSaving(true); setError('')
+        try {
+            await API.post(`/invoices/${invoiceId}/credit-notes`, {
+                than_id: cnThanId ? Number(cnThanId) : null,
+                return_qty: Number(cnQty),
+                rate: cnRate !== '' ? Number(cnRate) : null,
+                reason: cnReason.trim(),
+                restock: cnRestock,
+            })
+            setCnQty(''); setCnRate(''); setCnReason(''); setCnThanId(''); setShowCn(false)
+            await load()
+            if (onPaid) onPaid()
+        } catch (err) {
+            setError(err?.response?.data?.error || 'Could not issue credit note')
+        } finally {
+            setCnSaving(false)
         }
     }
 
@@ -170,26 +199,89 @@ export default function TaxInvoiceModal({ invoiceId, onClose, onPaid, endpointPr
                                 </div>
                             </div>
 
-                            {/* Quick Payment Collection (Admin only) */}
-                            {!readOnly && balanceDue > 0 && (
-                                <form onSubmit={handleCollect} style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: '10px 12px', marginBottom: 12 }}>
-                                    <div style={{ fontSize: 12, fontWeight: 700, color: '#166534', marginBottom: 6 }}>Record Payment Against This Invoice</div>
-                                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                                        <input type="number" step="0.01" min="0.01" max={balanceDue} value={payAmt}
-                                            onChange={e => setPayAmt(e.target.value)} className="input" style={{ width: 130 }} placeholder="Amount" required />
-                                        <select value={payMode} onChange={e => setPayMode(e.target.value)} className="input" style={{ width: 110 }}>
-                                            <option value="cash">Cash</option>
-                                            <option value="bank">Bank</option>
-                                            <option value="upi">UPI / QR</option>
-                                            <option value="cheque">Cheque</option>
-                                            <option value="mixed">Mixed</option>
-                                        </select>
-                                        <input value={payRef} onChange={e => setPayRef(e.target.value)} className="input" style={{ flex: 1, minWidth: 140 }} placeholder="UTR / Cheque / Ref #" />
-                                        <button type="submit" className="btn btn-primary" disabled={paying} style={{ padding: '6px 14px', fontSize: 13 }}>
-                                            {paying ? 'Saving…' : 'Collect Payment'}
+                            {/* Quick Payment Collection & Credit Note (Admin only) */}
+                            {!readOnly && (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 12 }}>
+                                    {balanceDue > 0 && (
+                                        <form onSubmit={handleCollect} style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: '10px 12px' }}>
+                                            <div style={{ fontSize: 12, fontWeight: 700, color: '#166534', marginBottom: 6 }}>Record Payment Against This Invoice</div>
+                                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                                                <input type="number" step="0.01" min="0.01" max={balanceDue} value={payAmt}
+                                                    onChange={e => setPayAmt(e.target.value)} className="input" style={{ width: 130 }} placeholder="Amount" required />
+                                                <select value={payMode} onChange={e => setPayMode(e.target.value)} className="input" style={{ width: 110 }}>
+                                                    <option value="cash">Cash</option>
+                                                    <option value="bank">Bank</option>
+                                                    <option value="upi">UPI / QR</option>
+                                                    <option value="cheque">Cheque</option>
+                                                    <option value="mixed">Mixed</option>
+                                                </select>
+                                                <input value={payRef} onChange={e => setPayRef(e.target.value)} className="input" style={{ flex: 1, minWidth: 140 }} placeholder="UTR / Cheque / Ref #" />
+                                                <button type="submit" className="btn btn-primary" disabled={paying} style={{ padding: '6px 14px', fontSize: 13 }}>
+                                                    {paying ? 'Saving…' : 'Collect Payment'}
+                                                </button>
+                                            </div>
+                                        </form>
+                                    )}
+                                    <div>
+                                        <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => setShowCn(v => !v)}>
+                                            {showCn ? 'Hide Credit Note Form' : '↩ Issue Sales Return / Credit Note'}
                                         </button>
+                                        {showCn && (
+                                            <form onSubmit={handleCreditNote} style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 8, padding: '10px 12px', marginTop: 8 }}>
+                                                <div style={{ fontSize: 12, fontWeight: 700, color: '#9a3412', marginBottom: 6 }}>Sales Return & Credit Note (with proportional tax)</div>
+                                                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                                                    {(invoice.items || []).some(i => i.than_id) && (
+                                                        <select className="input" value={cnThanId} onChange={e => {
+                                                            const tid = e.target.value
+                                                            setCnThanId(tid)
+                                                            const match = (invoice.items || []).find(i => String(i.than_id) === String(tid))
+                                                            if (match && !cnRate) setCnRate(String(match.unit_price || ''))
+                                                        }} style={{ width: 170 }}>
+                                                            <option value="">Select roll (optional)…</option>
+                                                            {(invoice.items || []).filter(i => i.than_id).map(i => (
+                                                                <option key={i.than_id} value={i.than_id}>{i.than_code || i.product_name}</option>
+                                                            ))}
+                                                        </select>
+                                                    )}
+                                                    <input type="number" step="0.01" min="0.01" value={cnQty} onChange={e => setCnQty(e.target.value)}
+                                                        className="input" style={{ width: 110 }} placeholder="Return (m)" required />
+                                                    <input type="number" step="0.01" min="0" value={cnRate} onChange={e => setCnRate(e.target.value)}
+                                                        className="input" style={{ width: 110 }} placeholder="Rate/m" />
+                                                    <input value={cnReason} onChange={e => setCnReason(e.target.value)}
+                                                        className="input" style={{ flex: 1, minWidth: 160 }} placeholder="Return reason (e.g. weave defect)" required />
+                                                    <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                                                        <input type="checkbox" checked={cnRestock} onChange={e => setCnRestock(e.target.checked)} />
+                                                        Restock Roll
+                                                    </label>
+                                                    <button type="submit" className="btn btn-primary" disabled={cnSaving} style={{ padding: '6px 12px', fontSize: 12 }}>
+                                                        {cnSaving ? 'Issuing…' : 'Issue Credit Note'}
+                                                    </button>
+                                                </div>
+                                            </form>
+                                        )}
                                     </div>
-                                </form>
+                                </div>
+                            )}
+
+                            {/* Credit Notes Applied */}
+                            {(invoice.credit_notes || []).length > 0 && (
+                                <div style={{ marginBottom: 12 }}>
+                                    <div style={{ fontSize: 12, fontWeight: 700, color: '#9a3412', marginBottom: 6 }}>Credit Notes Issued</div>
+                                    <table className="detail-table" style={{ width: '100%', fontSize: 12 }}>
+                                        <thead><tr><th>Credit Note #</th><th>Date</th><th>Qty</th><th>Reason</th><th style={{ textAlign: 'right' }}>Credit Total</th></tr></thead>
+                                        <tbody>
+                                            {invoice.credit_notes.map(cn => (
+                                                <tr key={cn.credit_note_id}>
+                                                    <td><strong>{cn.credit_note_number}</strong></td>
+                                                    <td>{String(cn.credit_date).slice(0, 10)}</td>
+                                                    <td>{Number(cn.return_qty).toFixed(2)}m {cn.than_code ? `(${cn.than_code})` : ''}</td>
+                                                    <td>{cn.reason}</td>
+                                                    <td style={{ textAlign: 'right', fontWeight: 600, color: '#9a3412' }}>-{money(cn.total_amount, currency)}</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
                             )}
 
                             {/* Payment History */}

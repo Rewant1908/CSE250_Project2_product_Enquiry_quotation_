@@ -576,6 +576,170 @@ router.post('/admin/recalculate-speeds', checkPermission('MANAGE_PRODUCTS'), asy
     res.json({ success: true, updated });
 });
 
+// ── GET /api/operations/bundles — Cut-Piece Lot Bundles ───────────────────────
+router.get('/bundles', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        const bundles = await conn.query(
+            `SELECT b.*,
+                    COUNT(t.than_id) AS item_count,
+                    GROUP_CONCAT(t.than_code ORDER BY t.than_code SEPARATOR ', ') AS than_codes
+             FROM cut_piece_bundles b
+             LEFT JOIN thans t ON t.bundle_id = b.bundle_id AND t.organization_id = b.organization_id
+             WHERE b.organization_id = ?
+             GROUP BY b.bundle_id
+             ORDER BY b.created_at DESC, b.bundle_id DESC
+             LIMIT 100`,
+            [orgId]
+        );
+        res.json(bundles);
+    } catch (err) {
+        logger.error({ err }, '[operations] GET /bundles');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/operations/bundles — Bundle Remnant / Cut-Piece Rolls ───────────
+router.post('/bundles', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
+    const { bundle_code, bundle_name, than_ids, bundle_price_per_meter, fabric_category, notes } = req.body;
+    const ids = Array.isArray(than_ids) ? than_ids.map(Number).filter(n => n > 0) : [];
+    if (!bundle_name?.trim() || ids.length === 0) {
+        return res.status(400).json({ error: 'bundle_name and non-empty than_ids are required' });
+    }
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        const placeholders = ids.map(() => '?').join(',');
+        const rolls = await conn.query(
+            `SELECT than_id, than_code, fabric_type, remaining_stock, selling_price, bundle_id
+             FROM thans
+             WHERE than_id IN (${placeholders}) AND organization_id = ? AND remaining_stock > 0
+             FOR UPDATE`,
+            [...ids, orgId]
+        );
+        if (rolls.length !== ids.length) {
+            await conn.rollback();
+            return res.status(404).json({ error: 'One or more thans were not found or have zero remaining stock' });
+        }
+
+        const totalMeters = Math.round(rolls.reduce((s, r) => s + Number(r.remaining_stock || 0), 0) * 100) / 100;
+        const avgPrice = rolls.reduce((s, r) => s + Number(r.selling_price || 0), 0) / rolls.length;
+        const pricePerM = bundle_price_per_meter !== undefined && bundle_price_per_meter !== ''
+            ? Number(bundle_price_per_meter)
+            : Math.round(avgPrice * 0.85 * 100) / 100;
+        const code = bundle_code?.trim() || `BND-${String(Date.now()).slice(-6)}`;
+        const category = fabric_category?.trim() || rolls[0].fabric_type || 'Mixed';
+
+        const [dup] = await conn.query(
+            `SELECT bundle_id FROM cut_piece_bundles WHERE bundle_code = ? AND organization_id = ?`,
+            [code, orgId]
+        );
+        if (dup) {
+            await conn.rollback();
+            return res.status(409).json({ error: `Bundle code "${code}" already exists` });
+        }
+
+        const ins = await conn.query(
+            `INSERT INTO cut_piece_bundles
+                (organization_id, bundle_code, bundle_name, fabric_category, total_meters, bundle_price_per_meter, status, notes)
+             VALUES (?, ?, ?, ?, ?, ?, 'available', ?)`,
+            [orgId, code, bundle_name.trim(), category, totalMeters, pricePerM, notes?.trim() || null]
+        );
+        const bundleId = Number(ins.insertId);
+
+        await conn.query(
+            `UPDATE thans SET bundle_id = ?, is_remnant = 1, updated_at = NOW()
+             WHERE than_id IN (${placeholders}) AND organization_id = ?`,
+            [bundleId, ...ids, orgId]
+        );
+
+        await conn.commit();
+        flush(`t:${orgId}:thans:*`).catch(() => {});
+        flush('thans:*').catch(() => {});
+        const [saved] = await conn.query(
+            `SELECT * FROM cut_piece_bundles WHERE bundle_id = ? AND organization_id = ?`,
+            [bundleId, orgId]
+        );
+        res.status(201).json({ success: true, bundle: saved, bundled_thans: rolls.length });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[operations] POST /bundles');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/operations/bundles/:id/sell — Sell Entire Cut-Piece Lot Bundle ──
+router.post('/bundles/:id/sell', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
+    const bundleId = Number(req.params.id);
+    const { retailer_id, payment_method = 'cash', notes } = req.body;
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        const [bundle] = await conn.query(
+            `SELECT * FROM cut_piece_bundles WHERE bundle_id = ? AND organization_id = ? FOR UPDATE`,
+            [bundleId, orgId]
+        );
+        if (!bundle) { await conn.rollback(); return res.status(404).json({ error: 'Bundle not found' }); }
+        if (bundle.status === 'sold') {
+            await conn.rollback();
+            return res.status(400).json({ error: 'Bundle is already marked sold' });
+        }
+
+        const thans = await conn.query(
+            `SELECT than_id, remaining_stock, warehouse_location
+             FROM thans WHERE bundle_id = ? AND organization_id = ? AND remaining_stock > 0 FOR UPDATE`,
+            [bundleId, orgId]
+        );
+
+        for (const t of thans) {
+            await conn.query(
+                `UPDATE thans SET remaining_stock = 0, status = 'sold_out', updated_at = NOW()
+                 WHERE than_id = ? AND organization_id = ?`,
+                [t.than_id, orgId]
+            );
+            await conn.query(
+                `INSERT INTO inventory_movements
+                    (organization_id, than_id, movement_type, quantity, from_location, to_location,
+                     reference_type, reference_id, notes, movement_date)
+                 VALUES (?, ?, 'stock_out', ?, ?, NULL, 'bundle_sale', ?, ?, current_timestamp())`,
+                [orgId, t.than_id, Number(t.remaining_stock), t.warehouse_location || null, bundleId, notes?.trim() || `Sold in bundle ${bundle.bundle_code}`]
+            );
+        }
+
+        const totalValue = Math.round(Number(bundle.total_meters || 0) * Number(bundle.bundle_price_per_meter || 0) * 100) / 100;
+        if (retailer_id && payment_method === 'credit' && totalValue > 0) {
+            await conn.query(
+                `UPDATE retailers SET outstanding_balance = outstanding_balance + ?
+                 WHERE retailer_id = ? AND organization_id = ?`,
+                [totalValue, Number(retailer_id), orgId]
+            );
+        }
+
+        await conn.query(
+            `UPDATE cut_piece_bundles SET status = 'sold' WHERE bundle_id = ? AND organization_id = ?`,
+            [bundleId, orgId]
+        );
+
+        await conn.commit();
+        flush(`t:${orgId}:thans:*`).catch(() => {});
+        flush('thans:*').catch(() => {});
+        res.json({ success: true, bundle_id: bundleId, status: 'sold', total_value: totalValue, cleared_thans: thans.length });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[operations] POST /bundles/:id/sell');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
 export async function recalculateSpeeds(explicitOrgId) {
     const orgId = explicitOrgId !== undefined && explicitOrgId !== null ? explicitOrgId : getOrgId(1);
     const deadDays = await getDeadStockDays(orgId);

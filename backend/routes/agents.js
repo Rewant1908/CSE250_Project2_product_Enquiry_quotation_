@@ -17,6 +17,7 @@ import { buildDealerTools }    from '../agents/tools/dealerTools.js'
 import { readMemory, writeMemorySnapshot, appendMemory, listMemoryFiles } from '../agents/runner/agentMemory.js'
 import { checkPermission }     from '../middleware/checkPermission.js'
 import { scopeGuardMiddleware } from '../middleware/scopeGuard.js'
+import { consumeAiQuota }       from '../services/usageMeterService.js'
 import {
   getHistory,
   appendMessages,
@@ -68,6 +69,16 @@ router.post('/chat', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
 
   if (!isAdmin && !allowedForDealer.has(requestedAgent)) {
     return res.status(403).json({ error: `Forbidden: agent '${requestedAgent}' is not allowed for your role` })
+  }
+
+  const quota = await consumeAiQuota(req.orgId || req.user?.organization_id || 1, pool).catch(() => ({ allowed: true }))
+  if (!quota.allowed) {
+    return res.status(quota.statusCode || 429).json({
+      error: quota.reason || 'Monthly AI quota exceeded',
+      code: 'AI_QUOTA_EXCEEDED',
+      used: quota.used,
+      limit: quota.limit,
+    })
   }
 
   // SSE headers

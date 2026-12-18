@@ -79,6 +79,9 @@ export default function QuotationHistory({ user }) {
         dispatch_date: new Date().toISOString().slice(0, 10),
         expected_delivery: '',
         delivery_status: 'in_transit',
+        is_partial: false,
+        dispatched_meters: '',
+        roll_codes: '',
         notes: '',
     })
     const [dispatchSaving, setDispatchSaving] = useState(false)
@@ -163,6 +166,9 @@ export default function QuotationHistory({ user }) {
             dispatch_date: new Date().toISOString().slice(0, 10),
             expected_delivery: '',
             delivery_status: q.delivery_status || 'in_transit',
+            is_partial: false,
+            dispatched_meters: '',
+            roll_codes: '',
             notes: '',
         })
         setDispatchModal({ ...q, order_id: orderId })
@@ -176,7 +182,7 @@ export default function QuotationHistory({ user }) {
             await API.patch(`/orders/${dispatchModal.order_id}/status`, {
                 status: dispatchForm.order_status,
             })
-            if (dispatchForm.transporter_name || dispatchForm.lr_number || dispatchForm.vehicle_number || dispatchForm.delivery_status) {
+            if (dispatchForm.transporter_name || dispatchForm.lr_number || dispatchForm.vehicle_number || dispatchForm.delivery_status || dispatchForm.is_partial) {
                 await API.post(`/orders/${dispatchModal.order_id}/dispatch`, {
                     transporter_name: dispatchForm.transporter_name,
                     lr_number: dispatchForm.lr_number,
@@ -184,6 +190,9 @@ export default function QuotationHistory({ user }) {
                     driver_name: dispatchForm.driver_name,
                     bale_count: dispatchForm.bale_count || null,
                     freight_charges: dispatchForm.freight_charges || 0,
+                    is_partial: Boolean(dispatchForm.is_partial),
+                    dispatched_meters: dispatchForm.dispatched_meters !== '' ? Number(dispatchForm.dispatched_meters) : null,
+                    roll_codes: dispatchForm.roll_codes || null,
                     dispatch_date: dispatchForm.dispatch_date,
                     expected_delivery: dispatchForm.expected_delivery || null,
                     delivery_status: dispatchForm.delivery_status,
@@ -403,6 +412,7 @@ export default function QuotationHistory({ user }) {
                                         <option value="confirmed">Confirmed</option>
                                         <option value="processing">Processing</option>
                                         <option value="packed">Packed (Bales Ready)</option>
+                                        <option value="partially_dispatched">Partially Dispatched (Backorder)</option>
                                         <option value="dispatched">Dispatched</option>
                                         <option value="delivered">Delivered</option>
                                     </select>
@@ -451,6 +461,23 @@ export default function QuotationHistory({ user }) {
                                     <span>Expected Delivery</span>
                                     <input className="input" type="date" value={dispatchForm.expected_delivery}
                                         onChange={e => setDispatchForm(f => ({ ...f, expected_delivery: e.target.value }))} />
+                                </label>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                    <span>Dispatched Meters (this leg)</span>
+                                    <input className="input" type="number" step="0.01" min="0" value={dispatchForm.dispatched_meters}
+                                        onChange={e => setDispatchForm(f => ({ ...f, dispatched_meters: e.target.value }))}
+                                        placeholder="e.g. 40" />
+                                </label>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                    <span>Roll Codes Shipped</span>
+                                    <input className="input" value={dispatchForm.roll_codes}
+                                        onChange={e => setDispatchForm(f => ({ ...f, roll_codes: e.target.value }))}
+                                        placeholder="e.g. T-101, T-102" />
+                                </label>
+                                <label style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, padding: '6px 8px', background: '#fff7ed', borderRadius: 6, border: '1px solid #fed7aa' }}>
+                                    <input type="checkbox" checked={dispatchForm.is_partial}
+                                        onChange={e => setDispatchForm(f => ({ ...f, is_partial: e.target.checked, order_status: e.target.checked ? 'partially_dispatched' : f.order_status }))} />
+                                    <span><strong>Partial Dispatch / Split Shipment</strong> — append a new dispatch leg and keep remaining meters as backorder</span>
                                 </label>
                                 <label style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
                                     <span>Dispatch Notes</span>

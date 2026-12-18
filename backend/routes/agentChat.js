@@ -8,6 +8,7 @@ import { runCoordinator } from '../agents/runner/coordinatorRunner.js'
 import { runWithTools } from '../agents/runner/toolRunner.js'
 import { buildDealerTools } from '../agents/tools/dealerTools.js'
 import { getHistory, appendMessages } from '../agents/runner/sessionStore.js'
+import { consumeAiQuota } from '../services/usageMeterService.js'
 import { randomUUID } from 'crypto'
 import db from '../db.js'
 import logger from '../logger.js'
@@ -18,6 +19,16 @@ router.post('/', checkPermission('USE_DEALER_AGENT'), async (req, res) => {
   const { session: sessionId, message, history = [] } = req.body
   const text = String(message || '').trim()
   if (!text) return res.status(400).json({ error: 'message is required' })
+
+  const quota = await consumeAiQuota(req.orgId || req.user?.organization_id || 1, db).catch(() => ({ allowed: true }))
+  if (!quota.allowed) {
+    return res.status(quota.statusCode || 429).json({
+      error: quota.reason || 'Monthly AI quota exceeded',
+      code: 'AI_QUOTA_EXCEEDED',
+      used: quota.used,
+      limit: quota.limit,
+    })
+  }
 
   res.setHeader('Content-Type', 'text/event-stream')
   res.setHeader('Cache-Control', 'no-cache')

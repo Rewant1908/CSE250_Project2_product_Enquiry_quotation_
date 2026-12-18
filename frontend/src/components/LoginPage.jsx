@@ -127,7 +127,11 @@ function runPreloader(onDone) {
 const BRAND_LETTERS = 'KT Impex'.split('')
 
 export default function LoginPage({ onLogin }) {
-  const [isSignup,      setIsSignup]      = useState(false)
+  const initialInvite = typeof window !== 'undefined'
+    ? (new URLSearchParams(window.location.search).get('invite') || '')
+    : ''
+  const [authMode,      setAuthMode]      = useState(initialInvite ? 'invite' : 'login') // login | signup | register_org | invite
+  const [inviteToken,   setInviteToken]   = useState(initialInvite)
   const [error,         setError]         = useState('')
   const [success,       setSuccess]       = useState('')
   const [loading,       setLoading]       = useState(false)
@@ -151,27 +155,56 @@ export default function LoginPage({ onLogin }) {
     setError(''); setSuccess(''); setLoading(true)
     const username = e.target.username.value.trim()
     const password = e.target.password.value.trim()
-    const email    = isSignup ? (e.target.email?.value?.trim() || '') : ''
-    // Fix: backend mounts auth at /api/auth/login and /api/auth/signup
-    const endpoint = isSignup ? '/auth/signup' : '/auth/login'
-    const body     = isSignup ? { username, password, email } : { username, password }
+    const email    = e.target.email?.value?.trim() || ''
+
     try {
-      const res  = await API.post(endpoint, body)
-      const data = res.data
-      if (isSignup) {
-        setIsSignup(false)
+      let res
+      if (authMode === 'register_org') {
+        res = await API.post('/auth/register-org', {
+          org_name: e.target.org_name.value.trim(),
+          currency: e.target.currency?.value || 'NPR',
+          tax_rate: Number(e.target.tax_rate?.value ?? 13),
+          username,
+          email,
+          password,
+        })
+      } else if (authMode === 'invite') {
+        res = await API.post('/auth/accept-invite', {
+          token: inviteToken.trim(),
+          username,
+          password,
+        })
+      } else if (authMode === 'signup') {
+        await API.post('/auth/signup', { username, password, email })
+        setAuthMode('login')
         setSuccess('Account created! Please login.')
+        setLoading(false)
+        return
       } else {
-        if (data.token) {
-          localStorage.setItem('kt_impex_token', data.token)
-        }
-        localStorage.setItem('kt_impex_user', JSON.stringify({
-          user_id:  data.user_id,
-          username: data.username,
-          role:     data.role,
-        }))
-        onLogin({ user_id: data.user_id, username: data.username, role: data.role })
+        res = await API.post('/auth/login', { username, password })
       }
+
+      const data = res.data
+      if (data.token) {
+        localStorage.setItem('kt_impex_token', data.token)
+      }
+      const userObj = {
+        user_id:        data.user_id,
+        username:       data.username,
+        role:           data.role,
+        platform_role:  data.platform_role || 'user',
+        org_id:         data.org_id || 1,
+        org_name:       data.org_name || 'KT Impex',
+        org_slug:       data.org_slug || 'kt-impex',
+        plan:           data.plan || 'starter',
+        invoice_prefix: data.invoice_prefix || 'KTI',
+        logo_url:       data.logo_url || null,
+      }
+      localStorage.setItem('kt_impex_user', JSON.stringify(userObj))
+      if (authMode === 'invite' && window.location.search) {
+        window.history.replaceState({}, '', window.location.pathname)
+      }
+      onLogin(userObj)
     } catch (err) {
       setError(err?.response?.data?.error || 'Cannot connect to server. Is the backend running?')
     }
@@ -344,37 +377,87 @@ export default function LoginPage({ onLogin }) {
             <div className="login-card" id="login">
               <div className="login-header">
                 <span className="brand-mark">KT</span>
-                <span className="login-brand-name">Dealer Portal</span>
+                <span className="login-brand-name">Textile ERP Portal</span>
               </div>
-              <h2 className="login-title">{isSignup ? 'Create Account' : 'Sign in'}</h2>
-              <p className="login-subtext">Login only to register dealers and generate quotations.</p>
+              <h2 className="login-title">
+                {authMode === 'register_org' ? 'Launch Business Workspace' :
+                 authMode === 'invite'       ? 'Accept Team Invite' :
+                 authMode === 'signup'       ? 'Create Dealer Account' : 'Sign in'}
+              </h2>
+              <p className="login-subtext">
+                {authMode === 'register_org'
+                  ? 'Set up your isolated wholesale textile organization in seconds.'
+                  : authMode === 'invite'
+                  ? 'Create your credentials to join the invited workspace.'
+                  : 'Access dealer quotations, orders, and textile warehouse operations.'}
+              </p>
               <form className="login-form" onSubmit={handleSubmit}>
+                {authMode === 'register_org' && (
+                  <>
+                    <div className="form-group">
+                      <label htmlFor="org_name">Company / Wholesale Firm Name *</label>
+                      <input id="org_name" name="org_name" type="text" placeholder="e.g. Himalayan Textiles" required />
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                      <div className="form-group">
+                        <label htmlFor="currency">Currency</label>
+                        <select id="currency" name="currency" defaultValue="NPR">
+                          <option value="NPR">NPR</option>
+                          <option value="INR">INR</option>
+                          <option value="USD">USD</option>
+                        </select>
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="tax_rate">VAT / GST %</label>
+                        <input id="tax_rate" name="tax_rate" type="number" step="0.01" defaultValue="13" />
+                      </div>
+                    </div>
+                  </>
+                )}
+                {authMode === 'invite' && (
+                  <div className="form-group">
+                    <label htmlFor="invite_token">Invitation Token</label>
+                    <input id="invite_token" type="text" value={inviteToken} onChange={e => setInviteToken(e.target.value)} required />
+                  </div>
+                )}
                 <div className="form-group">
                   <label htmlFor="username">Username</label>
                   <input id="username" name="username" type="text" placeholder="Enter username" required />
                 </div>
-                {isSignup && (
+                {(authMode === 'signup' || authMode === 'register_org') && (
                   <div className="form-group">
-                    <label htmlFor="email">Email (optional)</label>
+                    <label htmlFor="email">Email {authMode === 'register_org' ? '(billing)' : '(optional)'}</label>
                     <input id="email" name="email" type="email" placeholder="Enter email" />
                   </div>
                 )}
                 <div className="form-group">
                   <label htmlFor="password">Password</label>
-                  <input id="password" name="password" type="password" placeholder="Enter password" required />
+                  <input id="password" name="password" type="password" placeholder="Min 8 characters" required />
                 </div>
                 {error   && <p className="login-error">{error}</p>}
                 {success && <p className="login-success">{success}</p>}
                 <button type="submit" className="btn btn-primary login-btn" disabled={loading}>
-                  {loading ? '...' : isSignup ? 'Create Account' : 'Login'}
+                  {loading ? '...' :
+                   authMode === 'register_org' ? 'Create Organization' :
+                   authMode === 'invite'       ? 'Join Workspace' :
+                   authMode === 'signup'       ? 'Create Account' : 'Login'}
                 </button>
               </form>
-              <p className="login-toggle">
-                {isSignup ? 'Already have an account?' : "Don't have an account?"}{' '}
-                <span onClick={() => { setIsSignup(!isSignup); setError(''); setSuccess('') }}>
-                  {isSignup ? 'Login' : 'Sign Up'}
-                </span>
-              </p>
+              <div className="login-toggle" style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 12 }}>
+                <div>
+                  {authMode === 'login' ? "New dealer? " : "Already have an account? "}
+                  <span onClick={() => { setAuthMode(authMode === 'login' ? 'signup' : 'login'); setError(''); setSuccess('') }}>
+                    {authMode === 'login' ? 'Dealer Sign Up' : 'Back to Login'}
+                  </span>
+                </div>
+                <div>
+                  {authMode !== 'register_org' && (
+                    <span onClick={() => { setAuthMode('register_org'); setError(''); setSuccess('') }}>
+                      🚀 Register New Textile Business (SaaS)
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
           </section>
         </main>

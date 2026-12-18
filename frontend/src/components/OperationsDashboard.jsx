@@ -32,6 +32,10 @@ export default function OperationsDashboard({ user }) {
     const [adjustModal,     setAdjustModal]     = useState(null) // { than, movements }
     const [adjustForm,      setAdjustForm]      = useState({ adjustment_type: 'adjustment', deduct_meters: '', new_stock: '', mark_remnant: false, notes: '' })
     const [savingAction,    setSavingAction]    = useState(false)
+    const [bundles,         setBundles]         = useState([])
+    const [selectedThanIds, setSelectedThanIds] = useState([])
+    const [bundleModal,     setBundleModal]     = useState(false)
+    const [bundleForm,      setBundleForm]      = useState({ bundle_name: '', bundle_code: '', bundle_price_per_meter: '', notes: '' })
 
     const authHeader = useCallback(
         () => ({ 'x-user-id': String(user.user_id), 'x-user-role': user.role }),
@@ -46,13 +50,14 @@ export default function OperationsDashboard({ user }) {
     const loadDashboard = useCallback(async () => {
         setLoading(true)
         try {
-            const [dashRes, retailersRes, marginsRes, marginRetRes, baleBestRes, baleWorstRes] = await Promise.all([
+            const [dashRes, retailersRes, marginsRes, marginRetRes, baleBestRes, baleWorstRes, bundleRes] = await Promise.all([
                 API.get('/operations/dashboard',          { headers: authHeader() }),
                 API.get('/analytics/top-retailers',       { headers: authHeader() }),
                 API.get('/analytics/margin-per-supplier', { headers: authHeader() }),
                 API.get('/analytics/margin-per-retailer', { headers: authHeader() }),
                 API.get('/analytics/bale-performance',    { headers: authHeader(), params: { mode: 'best',  limit: 5 } }),
                 API.get('/analytics/bale-performance',    { headers: authHeader(), params: { mode: 'worst', limit: 5 } }),
+                API.get('/operations/bundles',            { headers: authHeader() }).catch(() => ({ data: [] })),
             ])
             setDashboard(dashRes.data)
             setTopRetailers(Array.isArray(retailersRes.data)   ? retailersRes.data   : [])
@@ -62,6 +67,7 @@ export default function OperationsDashboard({ user }) {
                 best:  Array.isArray(baleBestRes.data?.rows)  ? baleBestRes.data.rows  : [],
                 worst: Array.isArray(baleWorstRes.data?.rows) ? baleWorstRes.data.rows : [],
             })
+            setBundles(Array.isArray(bundleRes.data) ? bundleRes.data : [])
         } catch (err) {
             showToast(err?.response?.data?.error || err.message || 'Could not load dashboard', 'error')
         } finally {
@@ -86,6 +92,46 @@ export default function OperationsDashboard({ user }) {
             setSearching(false)
         }
     }, [query, maxPrice, remnantsOnly, authHeader])
+
+    const toggleThanSelect = (id) => {
+        setSelectedThanIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])
+    }
+
+    const handleCreateBundle = async (e) => {
+        e.preventDefault()
+        if (!bundleForm.bundle_name.trim() || selectedThanIds.length === 0) return
+        setSavingAction(true)
+        try {
+            const res = await API.post('/operations/bundles', {
+                bundle_name: bundleForm.bundle_name.trim(),
+                bundle_code: bundleForm.bundle_code.trim() || null,
+                than_ids: selectedThanIds,
+                bundle_price_per_meter: bundleForm.bundle_price_per_meter !== '' ? Number(bundleForm.bundle_price_per_meter) : undefined,
+                notes: bundleForm.notes.trim() || null,
+            }, { headers: authHeader() })
+            showToast(`Bundle ${res.data?.bundle?.bundle_code || ''} created!`, 'success')
+            setBundleModal(false)
+            setSelectedThanIds([])
+            setBundleForm({ bundle_name: '', bundle_code: '', bundle_price_per_meter: '', notes: '' })
+            loadDashboard()
+            if (searchDone) searchInventory()
+        } catch (err) {
+            showToast(err?.response?.data?.error || 'Could not create bundle', 'error')
+        } finally {
+            setSavingAction(false)
+        }
+    }
+
+    const handleSellBundle = async (bundleId) => {
+        try {
+            const res = await API.post(`/operations/bundles/${bundleId}/sell`, { payment_method: 'cash' }, { headers: authHeader() })
+            showToast(`Bundle sold! Cleared ${res.data?.cleared_thans || 0} rolls.`, 'success')
+            loadDashboard()
+            if (searchDone) searchInventory()
+        } catch (err) {
+            showToast(err?.response?.data?.error || 'Could not sell bundle', 'error')
+        }
+    }
 
     const openTransfer = (row) => {
         setTransferForm({ to_location: row.warehouse_location || '', notes: '' })
@@ -538,6 +584,11 @@ export default function OperationsDashboard({ user }) {
                     <button className="btn btn-primary" onClick={() => searchInventory()} disabled={searching}>
                         {searching ? 'Searching…' : 'Search'}
                     </button>
+                    {selectedThanIds.length > 0 && (
+                        <button type="button" className="btn btn-secondary" onClick={() => setBundleModal(true)}>
+                            🎁 Bundle Selected ({selectedThanIds.length})
+                        </button>
+                    )}
                 </div>
 
                 {searchDone && (
@@ -545,11 +596,14 @@ export default function OperationsDashboard({ user }) {
                         <div style={{ overflowX: 'auto' }}>
                         <table>
                             <thead>
-                                <tr><th>Than</th><th>Fabric</th><th>Shade / Width</th><th>Stock</th><th>Price/m</th><th>Margin/m</th><th>Location</th><th>Speed</th><th>Actions</th></tr>
+                                <tr><th></th><th>Than</th><th>Fabric</th><th>Shade / Width</th><th>Stock</th><th>Price/m</th><th>Margin/m</th><th>Location</th><th>Speed</th><th>Actions</th></tr>
                             </thead>
                             <tbody>
                                 {inventory.map(row => (
                                     <tr key={row.than_id}>
+                                        <td>
+                                            <input type="checkbox" checked={selectedThanIds.includes(row.than_id)} onChange={() => toggleThanSelect(row.than_id)} />
+                                        </td>
                                         <td>
                                             <strong>{row.than_code}</strong>
                                             {(row.is_remnant === 1 || Number(row.remaining_stock) < 3) && (
@@ -595,7 +649,83 @@ export default function OperationsDashboard({ user }) {
                         Enter a term above and press Search.
                     </p>
                 )}
+
+                {/* Cut-Piece Lot Bundles */}
+                {bundles.length > 0 && (
+                    <div style={{ marginTop: 22, paddingTop: 16, borderTop: '1px solid #e2e8f0' }}>
+                        <h3 style={{ marginBottom: 8, fontSize: 15 }}>Cut-Piece &amp; Remnant Lot Bundles ({bundles.length})</h3>
+                        <div style={{ overflowX: 'auto' }}>
+                            <table>
+                                <thead>
+                                    <tr><th>Bundle</th><th>Category</th><th>Rolls</th><th>Total Meters</th><th>Lot Rate/m</th><th>Total Value</th><th>Status</th><th>Action</th></tr>
+                                </thead>
+                                <tbody>
+                                    {bundles.map(b => (
+                                        <tr key={b.bundle_id}>
+                                            <td><strong>{b.bundle_name}</strong><div style={{ fontSize: 11, color: '#64748b' }}>{b.bundle_code}</div></td>
+                                            <td>{b.fabric_category || 'Mixed'}</td>
+                                            <td style={{ fontSize: 12 }}>{b.than_codes || `${b.item_count} rolls`}</td>
+                                            <td>{meters(b.total_meters)}</td>
+                                            <td>{money(b.bundle_price_per_meter)}</td>
+                                            <td style={{ fontWeight: 700 }}>{money(Number(b.total_meters || 0) * Number(b.bundle_price_per_meter || 0))}</td>
+                                            <td><span className="mini-pill">{b.status}</span></td>
+                                            <td>
+                                                {b.status === 'available' ? (
+                                                    <button type="button" className="btn btn-primary" style={{ fontSize: 11, padding: '3px 9px' }} onClick={() => handleSellBundle(b.bundle_id)}>
+                                                        Sell Lot
+                                                    </button>
+                                                ) : '—'}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                )}
             </section>
+
+            {/* Cut-Piece Lot Bundle Modal */}
+            {bundleModal && (
+                <div className="kt-modal-overlay" onClick={() => setBundleModal(false)}>
+                    <div className="kt-modal" style={{ maxWidth: 460, width: '95%' }} onClick={e => e.stopPropagation()}>
+                        <div className="kt-modal-header">
+                            <h3>Create Cut-Piece Lot Bundle ({selectedThanIds.length} rolls)</h3>
+                            <button className="kt-modal-close" onClick={() => setBundleModal(false)}>✕</button>
+                        </div>
+                        <form onSubmit={handleCreateBundle}>
+                            <div className="kt-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '1rem 1.25rem' }}>
+                                <label style={{ fontSize: 12 }}>
+                                    <span>Bundle Name *</span>
+                                    <input className="input" required placeholder="e.g. Cotton Remnant Value Pack #1"
+                                        value={bundleForm.bundle_name} onChange={e => setBundleForm(f => ({ ...f, bundle_name: e.target.value }))} />
+                                </label>
+                                <label style={{ fontSize: 12 }}>
+                                    <span>Bundle Code (optional)</span>
+                                    <input className="input" placeholder="Auto-generated if blank"
+                                        value={bundleForm.bundle_code} onChange={e => setBundleForm(f => ({ ...f, bundle_code: e.target.value }))} />
+                                </label>
+                                <label style={{ fontSize: 12 }}>
+                                    <span>Bundle Rate / m (defaults to 15% off avg)</span>
+                                    <input type="number" step="0.01" min="0" className="input" placeholder="e.g. 190"
+                                        value={bundleForm.bundle_price_per_meter} onChange={e => setBundleForm(f => ({ ...f, bundle_price_per_meter: e.target.value }))} />
+                                </label>
+                                <label style={{ fontSize: 12 }}>
+                                    <span>Notes</span>
+                                    <input className="input" placeholder="Mixed shades / sample pack notes"
+                                        value={bundleForm.notes} onChange={e => setBundleForm(f => ({ ...f, notes: e.target.value }))} />
+                                </label>
+                            </div>
+                            <div className="kt-modal-footer">
+                                <button type="button" className="btn btn-secondary" onClick={() => setBundleModal(false)}>Cancel</button>
+                                <button type="submit" className="btn btn-primary" disabled={savingAction}>
+                                    {savingAction ? 'Creating…' : 'Create Lot Bundle'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
 
             {/* Rack-to-Rack Transfer Modal */}
             {transferModal && (

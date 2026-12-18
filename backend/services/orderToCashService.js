@@ -8,7 +8,7 @@
 
 export async function getOrgBillingConfig(conn, orgId) {
     const [org] = await conn.query(
-        `SELECT organization_id, name, slug, currency, tax_rate, phone, email, address
+        `SELECT organization_id, name, slug, currency, tax_rate, invoice_prefix, logo_url, plan, phone, email, address
          FROM organizations WHERE organization_id = ? LIMIT 1`,
         [orgId]
     );
@@ -18,6 +18,9 @@ export async function getOrgBillingConfig(conn, orgId) {
         slug: 'kt-impex',
         currency: 'NPR',
         tax_rate: 18.00,
+        invoice_prefix: 'KTI',
+        logo_url: null,
+        plan: 'starter',
         phone: null,
         email: null,
         address: null,
@@ -258,7 +261,8 @@ export async function createInvoiceForSource(conn, orgId, {
 
     const invoiceId = Number(res.insertId);
     const year = new Date(`${invDate}T00:00:00Z`).getUTCFullYear();
-    const invoiceNumber = `KTI-${year}-${String(invoiceId).padStart(6, '0')}`;
+    const prefix = String(orgConfig.invoice_prefix || 'KTI').replace(/[^A-Z0-9-]/gi, '').toUpperCase() || 'KTI';
+    const invoiceNumber = `${prefix}-${year}-${String(invoiceId).padStart(6, '0')}`;
     await conn.query(
         `UPDATE invoices SET invoice_number = ? WHERE invoice_id = ? AND organization_id = ?`,
         [invoiceNumber, invoiceId, orgId]

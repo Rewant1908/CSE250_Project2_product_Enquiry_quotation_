@@ -312,4 +312,106 @@ router.delete('/:id', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
     } finally { if (conn) conn.release(); }
 });
 
+// ── GET /api/suppliers/:id/ledger — Supplier Payables Ledger ──────────────────
+router.get('/:id/ledger', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        const supplierId = Number(req.params.id);
+        conn = await pool.getConnection();
+
+        const [supplier] = await conn.query(
+            `SELECT ${SELECT_COLS}
+             FROM suppliers s
+             WHERE s.supplier_id = ? AND s.organization_id = ? AND ${SOFT_DELETE_FILTER}`,
+            [supplierId, orgId]
+        );
+        if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
+
+        const bales = await conn.query(
+            `SELECT bale_id, bale_code, arrival_date, purchase_invoice, fabric_category,
+                    purchase_cost, transport_cost, debit_note_amount, short_meters, status
+             FROM bales
+             WHERE supplier_id = ? AND organization_id = ?
+             ORDER BY arrival_date DESC, bale_id DESC`,
+            [supplierId, orgId]
+        );
+
+        const payments = await conn.query(
+            `SELECT sp.*, b.bale_code
+             FROM supplier_payments sp
+             LEFT JOIN bales b ON b.bale_id = sp.bale_id AND b.organization_id = sp.organization_id
+             WHERE sp.supplier_id = ? AND sp.organization_id = ?
+             ORDER BY sp.payment_date DESC, sp.supplier_payment_id DESC`,
+            [supplierId, orgId]
+        );
+
+        const totalPurchases = Math.round(
+            bales.reduce((s, b) => s + Number(b.purchase_cost || 0) + Number(b.transport_cost || 0), 0) * 100
+        ) / 100;
+        const totalDebitNotes = Math.round(
+            bales.reduce((s, b) => s + Number(b.debit_note_amount || 0), 0) * 100
+        ) / 100;
+        const totalPaid = Math.round(
+            payments.reduce((s, p) => s + Number(p.amount_paid || 0), 0) * 100
+        ) / 100;
+        const balancePayable = Math.max(0, Math.round((totalPurchases - totalDebitNotes - totalPaid) * 100) / 100);
+
+        res.json({
+            supplier,
+            summary: {
+                total_purchases: totalPurchases,
+                total_debit_notes: totalDebitNotes,
+                total_paid: totalPaid,
+                balance_payable: balancePayable,
+            },
+            bales,
+            payments,
+        });
+    } catch (err) {
+        logger.error({ err }, '[suppliers] GET /:id/ledger');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/suppliers/:id/payments — Record Mill Payment ────────────────────
+router.post('/:id/payments', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
+    const { bale_id, amount_paid, payment_date, mode = 'bank', reference_number, notes } = req.body;
+    const supplierId = Number(req.params.id);
+    const amt = Math.round(Number(amount_paid || 0) * 100) / 100;
+    if (!(amt > 0)) return res.status(400).json({ error: 'amount_paid must be greater than 0' });
+
+    const validModes = ['cash', 'bank', 'upi', 'cheque', 'mixed'];
+    const safeMode = validModes.includes(mode) ? mode : 'bank';
+    const pDate = payment_date || new Date().toISOString().slice(0, 10);
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+
+        const [supplier] = await conn.query(
+            `SELECT supplier_id FROM suppliers s
+             WHERE s.supplier_id = ? AND s.organization_id = ? AND ${SOFT_DELETE_FILTER}`,
+            [supplierId, orgId]
+        );
+        if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
+
+        const ins = await conn.query(
+            `INSERT INTO supplier_payments
+                (organization_id, supplier_id, bale_id, amount_paid, payment_date, mode, reference_number, notes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [orgId, supplierId, bale_id ? Number(bale_id) : null, amt, pDate, safeMode, reference_number?.trim() || null, notes?.trim() || null]
+        );
+        const [saved] = await conn.query(
+            `SELECT * FROM supplier_payments WHERE supplier_payment_id = ? AND organization_id = ?`,
+            [Number(ins.insertId), orgId]
+        );
+        res.status(201).json({ success: true, payment: saved });
+    } catch (err) {
+        logger.error({ err }, '[suppliers] POST /:id/payments');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
 export default router;

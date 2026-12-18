@@ -1,0 +1,364 @@
+import { useCallback, useEffect, useState } from 'react'
+import API from '../api'
+
+export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
+    const [tab, setTab]         = useState('settings') // settings | team | usage | super
+    const [loading, setLoading] = useState(true)
+    const [toast, setToast]     = useState(null)
+
+    const [org, setOrg]         = useState(null)
+    const [usage, setUsage]     = useState(null)
+    const [form, setForm]       = useState({
+        name: '', currency: 'NPR', tax_rate: '13', invoice_prefix: 'KTI',
+        logo_url: '', phone: '', email: '', address: '',
+    })
+    const [savingOrg, setSavingOrg] = useState(false)
+
+    const [members, setMembers]         = useState([])
+    const [invitations, setInvitations] = useState([])
+    const [invEmail, setInvEmail]       = useState('')
+    const [invRole, setInvRole]         = useState('dealer')
+    const [invSaving, setInvSaving]     = useState(false)
+    const [lastInviteUrl, setLastInviteUrl] = useState('')
+
+    const [superOrgs, setSuperOrgs] = useState([])
+
+    const notify = (msg, type = 'success') => {
+        setToast({ msg, type })
+        setTimeout(() => setToast(null), 3500)
+    }
+
+    const loadAll = useCallback(async () => {
+        setLoading(true)
+        try {
+            const [orgRes, memRes] = await Promise.all([
+                API.get('/saas/organization'),
+                API.get('/saas/members'),
+            ])
+            const o = orgRes.data?.organization
+            setOrg(o)
+            setUsage(orgRes.data?.usage)
+            if (o) {
+                setForm({
+                    name: o.name || '',
+                    currency: o.currency || 'NPR',
+                    tax_rate: String(o.tax_rate ?? 13),
+                    invoice_prefix: o.invoice_prefix || 'KTI',
+                    logo_url: o.logo_url || '',
+                    phone: o.phone || '',
+                    email: o.email || '',
+                    address: o.address || '',
+                })
+            }
+            setMembers(memRes.data?.members || [])
+            setInvitations(memRes.data?.invitations || [])
+            if (user?.platform_role === 'super_admin') {
+                const sRes = await API.get('/saas/super/organizations').catch(() => ({ data: { organizations: [] } }))
+                setSuperOrgs(sRes.data?.organizations || [])
+            }
+        } catch (err) {
+            notify(err?.response?.data?.error || 'Could not load workspace settings', 'error')
+        } finally {
+            setLoading(false)
+        }
+    }, [user?.platform_role])
+
+    useEffect(() => { loadAll() }, [loadAll])
+
+    const handleSaveOrg = async (e) => {
+        e.preventDefault()
+        setSavingOrg(true)
+        try {
+            const res = await API.put('/saas/organization', {
+                ...form,
+                tax_rate: Number(form.tax_rate),
+            })
+            notify('Organization billing & branding saved', 'success')
+            if (onOrgUpdated && res.data?.organization) onOrgUpdated(res.data.organization)
+            await loadAll()
+        } catch (err) {
+            notify(err?.response?.data?.error || 'Failed to save settings', 'error')
+        } finally {
+            setSavingOrg(false)
+        }
+    }
+
+    const handleInvite = async (e) => {
+        e.preventDefault()
+        if (!invEmail.trim()) return
+        setInvSaving(true)
+        try {
+            const res = await API.post('/saas/invitations', { email: invEmail.trim(), role: invRole })
+            setLastInviteUrl(res.data?.invitation?.invite_url || '')
+            setInvEmail('')
+            notify('Invitation generated!', 'success')
+            await loadAll()
+        } catch (err) {
+            notify(err?.response?.data?.error || 'Could not send invitation', 'error')
+        } finally {
+            setInvSaving(false)
+        }
+    }
+
+    const handleMemberChange = async (memberId, patch) => {
+        try {
+            await API.patch(`/saas/members/${memberId}`, patch)
+            notify('Member updated', 'success')
+            await loadAll()
+        } catch (err) {
+            notify(err?.response?.data?.error || 'Update failed', 'error')
+        }
+    }
+
+    const handleRevokeInvite = async (inviteId) => {
+        try {
+            await API.delete(`/saas/invitations/${inviteId}`)
+            notify('Invitation revoked', 'success')
+            await loadAll()
+        } catch (err) {
+            notify(err?.response?.data?.error || 'Revoke failed', 'error')
+        }
+    }
+
+    const handleSuperPatch = async (targetOrgId, patch) => {
+        try {
+            await API.patch(`/saas/super/organizations/${targetOrgId}`, patch)
+            notify('Tenant updated', 'success')
+            await loadAll()
+        } catch (err) {
+            notify(err?.response?.data?.error || 'Super-admin update failed', 'error')
+        }
+    }
+
+    const seatPct = usage ? Math.min(100, Math.round((usage.active_members / Math.max(1, usage.max_users)) * 100)) : 0
+    const aiPct   = usage ? Math.min(100, Math.round((usage.ai_messages_used / Math.max(1, usage.max_ai_messages_mo)) * 100)) : 0
+
+    return (
+        <div className="kt-modal-overlay" onClick={onClose}>
+            <div className="kt-modal" style={{ maxWidth: 840, width: '96%', background: '#ffffff', color: '#1e293b' }} onClick={e => e.stopPropagation()}>
+                <div className="kt-modal-header">
+                    <div>
+                        <h3 style={{ margin: 0 }}>SaaS Workspace &amp; Organization Settings</h3>
+                        <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
+                            {org?.name || user?.org_name || 'Workspace'} · Plan: <strong style={{ textTransform: 'uppercase' }}>{org?.plan || 'starter'}</strong>
+                        </div>
+                    </div>
+                    <button className="kt-modal-close" onClick={onClose}>✕</button>
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, padding: '10px 24px', borderBottom: '1px solid #e2e8f0', flexWrap: 'wrap', background: '#f8fafc' }}>
+                    <button className={`btn ${tab === 'settings' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('settings')}>🏢 Branding &amp; Tax</button>
+                    <button className={`btn ${tab === 'team' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('team')}>👥 Team &amp; Invites ({members.length})</button>
+                    <button className={`btn ${tab === 'usage' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('usage')}>📊 Plan &amp; AI Metering</button>
+                    {user?.platform_role === 'super_admin' && (
+                        <button className={`btn ${tab === 'super' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('super')}>🛡️ Super-Admin Console</button>
+                    )}
+                </div>
+
+                <div className="kt-modal-body" style={{ padding: '1.25rem' }}>
+                    {toast && (
+                        <div style={{
+                            marginBottom: 12, padding: '8px 12px', borderRadius: 6, fontSize: 13, fontWeight: 600,
+                            background: toast.type === 'error' ? '#fee2e2' : '#dcfce7',
+                            color: toast.type === 'error' ? '#991b1b' : '#166534',
+                        }}>
+                            {toast.msg}
+                        </div>
+                    )}
+                    {loading && <p style={{ color: '#64748b' }}>Loading workspace settings…</p>}
+
+                    {!loading && tab === 'settings' && (
+                        <form onSubmit={handleSaveOrg}>
+                            <div className="form-grid">
+                                <div className="form-group">
+                                    <label>Business / Organization Name *</label>
+                                    <input required value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} />
+                                </div>
+                                <div className="form-group">
+                                    <label>Invoice Prefix</label>
+                                    <input maxLength={12} value={form.invoice_prefix} onChange={e => setForm(f => ({ ...f, invoice_prefix: e.target.value.toUpperCase() }))} placeholder="e.g. KTI" />
+                                </div>
+                                <div className="form-group">
+                                    <label>Default Currency</label>
+                                    <select value={form.currency} onChange={e => setForm(f => ({ ...f, currency: e.target.value }))}>
+                                        <option value="NPR">NPR (Nepalese Rupee)</option>
+                                        <option value="INR">INR (Indian Rupee)</option>
+                                        <option value="USD">USD (US Dollar)</option>
+                                        <option value="BDT">BDT (Bangladeshi Taka)</option>
+                                    </select>
+                                </div>
+                                <div className="form-group">
+                                    <label>VAT / GST Rate (%)</label>
+                                    <input type="number" step="0.01" min="0" max="50" value={form.tax_rate} onChange={e => setForm(f => ({ ...f, tax_rate: e.target.value }))} />
+                                </div>
+                                <div className="form-group">
+                                    <label>Contact Phone</label>
+                                    <input value={form.phone} onChange={e => setForm(f => ({ ...f, phone: e.target.value }))} />
+                                </div>
+                                <div className="form-group">
+                                    <label>Billing Email</label>
+                                    <input type="email" value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} />
+                                </div>
+                                <div className="form-group">
+                                    <label>White-Label Logo URL (optional)</label>
+                                    <input value={form.logo_url} onChange={e => setForm(f => ({ ...f, logo_url: e.target.value }))} placeholder="https://..." />
+                                </div>
+                                <div className="form-group">
+                                    <label>Business Address</label>
+                                    <input value={form.address} onChange={e => setForm(f => ({ ...f, address: e.target.value }))} />
+                                </div>
+                            </div>
+                            <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
+                                <button type="submit" className="btn btn-primary" disabled={savingOrg}>
+                                    {savingOrg ? 'Saving…' : 'Save Organization Settings'}
+                                </button>
+                            </div>
+                        </form>
+                    )}
+
+                    {!loading && tab === 'team' && (
+                        <div>
+                            <form onSubmit={handleInvite} style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: 12, marginBottom: 14 }}>
+                                <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>Invite Team Member or Dealer</div>
+                                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                                    <input type="email" required className="input" style={{ flex: 1, minWidth: 200 }} placeholder="teammate@company.com"
+                                        value={invEmail} onChange={e => setInvEmail(e.target.value)} />
+                                    <select className="input" style={{ width: 130 }} value={invRole} onChange={e => setInvRole(e.target.value)}>
+                                        <option value="dealer">Dealer</option>
+                                        <option value="staff">Staff</option>
+                                        <option value="admin">Admin</option>
+                                    </select>
+                                    <button type="submit" className="btn btn-primary" disabled={invSaving}>
+                                        {invSaving ? 'Inviting…' : 'Generate Invite Link'}
+                                    </button>
+                                </div>
+                                {lastInviteUrl && (
+                                    <div style={{ marginTop: 8, fontSize: 12, background: '#dcfce7', padding: '6px 10px', borderRadius: 6, wordBreak: 'break-all' }}>
+                                        Invite Link: <strong>{lastInviteUrl}</strong>
+                                    </div>
+                                )}
+                            </form>
+
+                            <h4 style={{ marginBottom: 6, fontSize: 13 }}>Active Members ({members.length})</h4>
+                            <table className="detail-table" style={{ width: '100%', fontSize: 12, marginBottom: 16 }}>
+                                <thead><tr><th>Username</th><th>Email</th><th>Role</th><th>Status</th><th>Action</th></tr></thead>
+                                <tbody>
+                                    {members.map(m => (
+                                        <tr key={m.member_id}>
+                                            <td><strong>{m.username}</strong></td>
+                                            <td>{m.email || '—'}</td>
+                                            <td>
+                                                <select className="input" style={{ fontSize: 12, padding: '2px 6px' }} value={m.role}
+                                                    disabled={m.role === 'owner' && m.user_id === user?.user_id}
+                                                    onChange={e => handleMemberChange(m.member_id, { role: e.target.value })}>
+                                                    <option value="owner">owner</option>
+                                                    <option value="admin">admin</option>
+                                                    <option value="staff">staff</option>
+                                                    <option value="dealer">dealer</option>
+                                                </select>
+                                            </td>
+                                            <td>{m.is_active ? 'Active' : 'Suspended'}</td>
+                                            <td>
+                                                {m.user_id !== user?.user_id && (
+                                                    <button type="button" className="btn btn-secondary" style={{ fontSize: 11, padding: '2px 8px' }}
+                                                        onClick={() => handleMemberChange(m.member_id, { is_active: !m.is_active })}>
+                                                        {m.is_active ? 'Disable' : 'Enable'}
+                                                    </button>
+                                                )}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+
+                            {invitations.length > 0 && (
+                                <>
+                                    <h4 style={{ marginBottom: 6, fontSize: 13 }}>Pending Invitations ({invitations.length})</h4>
+                                    <table className="detail-table" style={{ width: '100%', fontSize: 12 }}>
+                                        <thead><tr><th>Email</th><th>Role</th><th>Expires</th><th>Action</th></tr></thead>
+                                        <tbody>
+                                            {invitations.map(inv => (
+                                                <tr key={inv.invite_id}>
+                                                    <td>{inv.email}</td>
+                                                    <td>{inv.role}</td>
+                                                    <td>{String(inv.expires_at).slice(0, 10)}</td>
+                                                    <td>
+                                                        <button type="button" className="btn btn-decline" style={{ fontSize: 11, padding: '2px 8px' }}
+                                                            onClick={() => handleRevokeInvite(inv.invite_id)}>
+                                                            Revoke
+                                                        </button>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </>
+                            )}
+                        </div>
+                    )}
+
+                    {!loading && tab === 'usage' && usage && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: 14 }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 700, marginBottom: 6 }}>
+                                    <span>Team Seats Used</span>
+                                    <span>{usage.active_members} / {usage.max_users}</span>
+                                </div>
+                                <div style={{ height: 10, background: '#e2e8f0', borderRadius: 6, overflow: 'hidden' }}>
+                                    <div style={{ width: `${seatPct}%`, height: '100%', background: seatPct > 85 ? '#dc2626' : '#0f766e' }} />
+                                </div>
+                            </div>
+                            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: 14 }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 700, marginBottom: 6 }}>
+                                    <span>Monthly AI Agent Messages ({org?.usage_period})</span>
+                                    <span>{usage.ai_messages_used} / {usage.max_ai_messages_mo}</span>
+                                </div>
+                                <div style={{ height: 10, background: '#e2e8f0', borderRadius: 6, overflow: 'hidden' }}>
+                                    <div style={{ width: `${aiPct}%`, height: '100%', background: aiPct > 85 ? '#dc2626' : '#8f1d1d' }} />
+                                </div>
+                            </div>
+                            <div style={{ fontSize: 13, color: '#475569' }}>
+                                Active Catalogue Products: <strong>{usage.total_products}</strong> · Active Plan: <strong style={{ textTransform: 'uppercase' }}>{org?.plan}</strong>
+                            </div>
+                        </div>
+                    )}
+
+                    {!loading && tab === 'super' && user?.platform_role === 'super_admin' && (
+                        <div style={{ overflowX: 'auto' }}>
+                            <table className="detail-table" style={{ width: '100%', fontSize: 12 }}>
+                                <thead>
+                                    <tr><th>ID</th><th>Organization</th><th>Currency / Tax</th><th>Plan</th><th>Members</th><th>AI Usage</th><th>Status</th></tr>
+                                </thead>
+                                <tbody>
+                                    {superOrgs.map(o => (
+                                        <tr key={o.organization_id}>
+                                            <td>#{o.organization_id}</td>
+                                            <td><strong>{o.name}</strong><div style={{ color: '#64748b' }}>{o.slug}</div></td>
+                                            <td>{o.currency} · {Number(o.tax_rate).toFixed(1)}% ({o.invoice_prefix})</td>
+                                            <td>
+                                                <select className="input" style={{ fontSize: 12, padding: '2px 6px' }} value={o.plan}
+                                                    onChange={e => handleSuperPatch(o.organization_id, { plan: e.target.value })}>
+                                                    <option value="starter">starter</option>
+                                                    <option value="growth">growth</option>
+                                                    <option value="enterprise">enterprise</option>
+                                                </select>
+                                            </td>
+                                            <td>{o.active_members} / {o.max_users}</td>
+                                            <td>{o.ai_messages_used_mo} / {o.max_ai_messages_mo}</td>
+                                            <td>
+                                                <button type="button" className={`btn ${o.is_active ? 'btn-accept' : 'btn-decline'}`} style={{ fontSize: 11, padding: '2px 8px' }}
+                                                    onClick={() => handleSuperPatch(o.organization_id, { is_active: !o.is_active })}>
+                                                    {o.is_active ? 'Active' : 'Suspended'}
+                                                </button>
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    )
+}

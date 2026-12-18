@@ -18,7 +18,7 @@ import { ensureOrderForQuotation } from '../services/orderToCashService.js';
 
 const router = Router();
 
-const VALID_ORDER_STATUSES = ['confirmed', 'processing', 'packed', 'dispatched', 'delivered', 'cancelled'];
+const VALID_ORDER_STATUSES = ['confirmed', 'processing', 'packed', 'partially_dispatched', 'dispatched', 'delivered', 'cancelled'];
 const VALID_DELIVERY_STATUSES = ['preparing', 'in_transit', 'out_for_delivery', 'delivered', 'returned'];
 
 function currentOrgId(req) {
@@ -43,6 +43,7 @@ router.get('/', checkPermission('MANAGE_ORDERS'), async (req, res) => {
         const rows = await conn.query(
             `SELECT o.order_id, o.order_number, o.quotation_id, o.transaction_id,
                     o.customer_id, o.retailer_id, o.status, o.expected_dispatch, o.notes,
+                    o.ordered_meters, o.dispatched_meters,
                     o.created_at, o.updated_at,
                     q.quotation_number, q.total_amount AS quotation_amount,
                     COALESCE(c.customer_name, r.shop_name) AS customer_name,
@@ -200,6 +201,9 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
         tracking_number,
         bale_count,
         freight_charges,
+        dispatched_meters,
+        roll_codes,
+        is_partial = false,
         dispatch_date,
         expected_delivery,
         delivery_status = 'in_transit',
@@ -216,7 +220,8 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
         const orderId = Number(req.params.id);
         conn = await pool.getConnection();
         const [order] = await conn.query(
-            `SELECT order_id, status FROM orders WHERE order_id = ? AND organization_id = ?`,
+            `SELECT order_id, quotation_id, status, ordered_meters, dispatched_meters
+             FROM orders WHERE order_id = ? AND organization_id = ?`,
             [orderId, orgId]
         );
         if (!order) return res.status(404).json({ error: 'Order not found' });
@@ -224,10 +229,25 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
         await conn.beginTransaction();
         const dDate = dispatch_date || new Date().toISOString().slice(0, 10);
 
-        const [existingDispatch] = await conn.query(
-            `SELECT dispatch_id FROM dispatches WHERE order_id = ? AND organization_id = ? LIMIT 1`,
-            [orderId, orgId]
-        );
+        let orderedMeters = order.ordered_meters != null ? Number(order.ordered_meters) : null;
+        if (orderedMeters === null && order.quotation_id) {
+            const [agg] = await conn.query(
+                `SELECT COALESCE(SUM(quantity), 0) AS qty_sum FROM quotation_items WHERE quotation_id = ? AND organization_id = ?`,
+                [order.quotation_id, orgId]
+            );
+            orderedMeters = Number(agg?.qty_sum || 0);
+        }
+
+        const [existingDispatch] = is_partial
+            ? [null]
+            : await conn.query(
+                `SELECT dispatch_id FROM dispatches WHERE order_id = ? AND organization_id = ? LIMIT 1`,
+                [orderId, orgId]
+            );
+
+        const legMeters = dispatched_meters !== undefined && dispatched_meters !== '' && dispatched_meters !== null
+            ? Number(dispatched_meters)
+            : null;
 
         let dispatchId;
         if (existingDispatch) {
@@ -241,6 +261,8 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
                      tracking_number   = COALESCE(?, tracking_number),
                      bale_count        = COALESCE(?, bale_count),
                      freight_charges   = COALESCE(?, freight_charges),
+                     dispatched_meters = COALESCE(?, dispatched_meters),
+                     roll_codes        = COALESCE(?, roll_codes),
                      dispatch_date     = ?,
                      expected_delivery = COALESCE(?, expected_delivery),
                      delivery_status   = ?,
@@ -255,6 +277,8 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
                     tracking_number?.trim() || lr_number?.trim() || null,
                     bale_count !== undefined && bale_count !== '' ? Number(bale_count) : null,
                     freight_charges !== undefined && freight_charges !== '' ? Number(freight_charges) : null,
+                    legMeters,
+                    roll_codes?.trim() || null,
                     dDate,
                     expected_delivery || null,
                     delivery_status,
@@ -268,8 +292,9 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
                 `INSERT INTO dispatches
                     (organization_id, order_id, transporter_name, lr_number, vehicle_number,
                      driver_name, tracking_number, bale_count, freight_charges,
+                     dispatched_meters, roll_codes,
                      dispatch_date, expected_delivery, delivery_status, notes)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 [
                     orgId,
                     orderId,
@@ -280,6 +305,8 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
                     tracking_number?.trim() || lr_number?.trim() || null,
                     bale_count ? Number(bale_count) : null,
                     Number(freight_charges || 0),
+                    legMeters,
+                    roll_codes?.trim() || null,
                     dDate,
                     expected_delivery || null,
                     delivery_status,
@@ -289,15 +316,29 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
             dispatchId = Number(ins.insertId);
         }
 
-        // Sync order.status cleanly with dispatch progress
+        const [dispAgg] = await conn.query(
+            `SELECT COALESCE(SUM(dispatched_meters), 0) AS total_disp FROM dispatches WHERE order_id = ? AND organization_id = ?`,
+            [orderId, orgId]
+        );
+        const totalDispatched = Math.round(Number(dispAgg?.total_disp || 0) * 100) / 100;
+
+        // Sync order.status cleanly with partial or full dispatch progress
         let nextOrderStatus = order.status;
-        if (delivery_status === 'preparing' && order.status === 'confirmed') nextOrderStatus = 'packed';
-        else if (delivery_status === 'in_transit' || delivery_status === 'out_for_delivery') nextOrderStatus = 'dispatched';
-        else if (delivery_status === 'delivered') nextOrderStatus = 'delivered';
+        if (delivery_status === 'preparing' && order.status === 'confirmed') {
+            nextOrderStatus = 'packed';
+        } else if (delivery_status === 'delivered') {
+            nextOrderStatus = 'delivered';
+        } else if (is_partial && orderedMeters > 0 && totalDispatched > 0 && totalDispatched < orderedMeters) {
+            nextOrderStatus = 'partially_dispatched';
+        } else if (delivery_status === 'in_transit' || delivery_status === 'out_for_delivery') {
+            nextOrderStatus = 'dispatched';
+        }
 
         await conn.query(
-            `UPDATE orders SET status = ?, updated_at = NOW() WHERE order_id = ? AND organization_id = ?`,
-            [nextOrderStatus, orderId, orgId]
+            `UPDATE orders
+             SET status = ?, ordered_meters = COALESCE(ordered_meters, ?), dispatched_meters = ?, updated_at = NOW()
+             WHERE order_id = ? AND organization_id = ?`,
+            [nextOrderStatus, orderedMeters, totalDispatched, orderId, orgId]
         );
 
         await conn.commit();

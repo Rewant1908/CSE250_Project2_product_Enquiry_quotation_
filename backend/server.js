@@ -38,6 +38,7 @@ import dealersRouter    from './routes/dealers.js';
 import agentChatRouter  from './routes/agentChat.js';
 import ordersRouter     from './routes/orders.js';
 import invoicesRouter   from './routes/invoices.js';
+import saasRouter       from './routes/saas.js';
 import { tenantMiddleware } from './middleware/tenantMiddleware.js';
 
 // ── App ───────────────────────────────────────────────────────────────────
@@ -111,6 +112,7 @@ app.use('/api/dealers',                dealersRouter);
 app.use('/api/agents/user-chat',       agentChatRouter);
 app.use('/api/orders',                 ordersRouter);
 app.use('/api/invoices',               invoicesRouter);
+app.use('/api/saas',                   saasRouter);
 
 // ── Health & Readiness ──────────────────────────────────────────────────────
 app.get('/health', (_req, res) => res.json({

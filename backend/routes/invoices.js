@@ -80,6 +80,32 @@ router.get('/', checkPermission('MANAGE_INVOICES'), async (req, res) => {
     } finally { if (conn) conn.release(); }
 });
 
+// ── GET /api/invoices/credit-notes — Sales Returns & Credit Notes Register ─────
+router.get('/credit-notes', checkPermission('MANAGE_INVOICES'), async (req, res) => {
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        const rows = await conn.query(
+            `SELECT cn.*, inv.invoice_number, t.than_code,
+                    COALESCE(r.shop_name, c.customer_name, 'Walk-in') AS party_name
+             FROM credit_notes cn
+             LEFT JOIN invoices inv  ON inv.invoice_id  = cn.invoice_id  AND inv.organization_id  = cn.organization_id
+             LEFT JOIN thans t       ON t.than_id       = cn.than_id     AND t.organization_id    = cn.organization_id
+             LEFT JOIN retailers r   ON r.retailer_id   = cn.retailer_id AND r.organization_id    = cn.organization_id
+             LEFT JOIN customers c   ON c.customer_id   = cn.customer_id AND c.organization_id    = cn.organization_id
+             WHERE cn.organization_id = ?
+             ORDER BY cn.credit_date DESC, cn.credit_note_id DESC
+             LIMIT 200`,
+            [orgId]
+        );
+        res.json(rows);
+    } catch (err) {
+        logger.error({ err }, '[invoices] GET /credit-notes');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
 // ── GET /api/invoices/:id ─────────────────────────────────────────────────────
 router.get('/:id', checkPermission('MANAGE_INVOICES'), async (req, res) => {
     let conn;
@@ -149,11 +175,21 @@ router.get('/:id', checkPermission('MANAGE_INVOICES'), async (req, res) => {
             [inv.invoice_id, orgId]
         );
 
+        const creditNotes = await conn.query(
+            `SELECT cn.*, t.than_code
+             FROM credit_notes cn
+             LEFT JOIN thans t ON t.than_id = cn.than_id AND t.organization_id = cn.organization_id
+             WHERE cn.invoice_id = ? AND cn.organization_id = ?
+             ORDER BY cn.credit_note_id DESC`,
+            [inv.invoice_id, orgId]
+        );
+
         res.json({
             ...inv,
             organization: org,
             items,
             payments,
+            credit_notes: creditNotes,
         });
     } catch (err) {
         logger.error({ err }, '[invoices] GET /:id');
@@ -274,6 +310,118 @@ router.post('/:id/payments', checkPermission('RECORD_PAYMENT'), async (req, res)
         const code = err.statusCode || 500;
         if (code >= 500) logger.error({ err }, '[invoices] POST /:id/payments');
         res.status(code).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/invoices/:id/credit-notes — Sales Return & Credit Note ──────────
+router.post('/:id/credit-notes', checkPermission('MANAGE_INVOICES'), async (req, res) => {
+    const { than_id, return_qty, rate, reason, restock = true, credit_date } = req.body;
+    const invoiceId = Number(req.params.id);
+    const qty = Math.round(Number(return_qty || 0) * 100) / 100;
+    if (!(qty > 0)) return res.status(400).json({ error: 'return_qty must be greater than 0' });
+    if (!reason?.trim()) return res.status(400).json({ error: 'Return reason is required' });
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        const [inv] = await conn.query(
+            `SELECT * FROM invoices WHERE invoice_id = ? AND organization_id = ? FOR UPDATE`,
+            [invoiceId, orgId]
+        );
+        if (!inv) { await conn.rollback(); return res.status(404).json({ error: 'Invoice not found' }); }
+
+        let unitRate = rate !== undefined && rate !== null && rate !== '' ? Number(rate) : null;
+        if (unitRate === null && than_id) {
+            const [t] = await conn.query(
+                `SELECT selling_price FROM thans WHERE than_id = ? AND organization_id = ?`,
+                [than_id, orgId]
+            );
+            unitRate = t ? Number(t.selling_price) : 0;
+        }
+        if (unitRate === null) unitRate = Number(inv.subtotal_amount || 0) > 0 ? Number(inv.subtotal_amount) / qty : 0;
+
+        const subtotal = Math.round(qty * unitRate * 100) / 100;
+        const taxRate = Number(inv.tax_rate || 0);
+        const taxAmt = Math.round(subtotal * (taxRate / 100) * 100) / 100;
+        const totalCN = Math.round((subtotal + taxAmt) * 100) / 100;
+        const cDate = credit_date || new Date().toISOString().slice(0, 10);
+
+        const tempNo = `KTCN-TMP-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const ins = await conn.query(
+            `INSERT INTO credit_notes
+                (organization_id, credit_note_number, invoice_id, retailer_id, customer_id, than_id,
+                 return_qty, rate, subtotal_amount, tax_rate, tax_amount, total_amount, reason, restock, status, credit_date)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'applied', ?)`,
+            [
+                orgId, tempNo, invoiceId, inv.retailer_id || null, inv.customer_id || null,
+                than_id ? Number(than_id) : null, qty, unitRate, subtotal, taxRate, taxAmt, totalCN,
+                reason.trim(), restock ? 1 : 0, cDate,
+            ]
+        );
+        const cnId = Number(ins.insertId);
+        const cnNo = `KTCN-${cDate.slice(0, 4)}-${String(cnId).padStart(6, '0')}`;
+        await conn.query(
+            `UPDATE credit_notes SET credit_note_number = ? WHERE credit_note_id = ? AND organization_id = ?`,
+            [cnNo, cnId, orgId]
+        );
+
+        const totalInv = Number(inv.total_amount || 0);
+        const newPaid = Math.min(totalInv, Math.round((Number(inv.amount_paid || 0) + totalCN) * 100) / 100);
+        const newStatus = newPaid >= totalInv - 0.005 ? 'paid' : (newPaid > 0 ? 'partial' : inv.status);
+        await conn.query(
+            `UPDATE invoices SET amount_paid = ?, status = ?, updated_at = NOW()
+             WHERE invoice_id = ? AND organization_id = ?`,
+            [newPaid, newStatus, invoiceId, orgId]
+        );
+
+        if (inv.retailer_id) {
+            await conn.query(
+                `UPDATE retailers SET outstanding_balance = GREATEST(outstanding_balance - ?, 0)
+                 WHERE retailer_id = ? AND organization_id = ?`,
+                [totalCN, inv.retailer_id, orgId]
+            );
+        }
+
+        if (restock && than_id) {
+            const [tRow] = await conn.query(
+                `SELECT than_id, warehouse_location FROM thans WHERE than_id = ? AND organization_id = ? FOR UPDATE`,
+                [Number(than_id), orgId]
+            );
+            if (tRow) {
+                await conn.query(
+                    `UPDATE thans
+                     SET remaining_stock = remaining_stock + ?, status = 'available', updated_at = NOW()
+                     WHERE than_id = ? AND organization_id = ?`,
+                    [qty, Number(than_id), orgId]
+                );
+                await conn.query(
+                    `INSERT INTO inventory_movements
+                        (organization_id, than_id, movement_type, quantity, from_location, to_location,
+                         reference_type, reference_id, notes, movement_date)
+                     VALUES (?, ?, 'return', ?, NULL, ?, 'credit_note', ?, ?, current_timestamp())`,
+                    [orgId, Number(than_id), qty, tRow.warehouse_location || null, cnId, `Sales return ${cnNo}: ${reason.trim()}`]
+                );
+            }
+        }
+
+        await conn.commit();
+        const [saved] = await conn.query(
+            `SELECT * FROM credit_notes WHERE credit_note_id = ? AND organization_id = ?`,
+            [cnId, orgId]
+        );
+        res.status(201).json({
+            success: true,
+            credit_note: saved,
+            invoice_status: newStatus,
+            new_amount_paid: newPaid,
+        });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[invoices] POST /:id/credit-notes');
+        res.status(500).json({ error: err.message });
     } finally { if (conn) conn.release(); }
 });
 

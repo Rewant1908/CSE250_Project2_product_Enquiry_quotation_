@@ -21,6 +21,9 @@ export default function SupplierManager({ user }) {
     const [toast, setToast]         = useState(null)
     const [loading, setLoading]     = useState(false)
     const [savingPo, setSavingPo]   = useState(false)
+    const [ledgerModal, setLedgerModal] = useState(null)
+    const [millPay, setMillPay]     = useState({ amount_paid: '', mode: 'bank', reference_number: '', bale_id: '', notes: '' })
+    const [payingMill, setPayingMill] = useState(false)
 
     const load = () => {
         API.get('/suppliers/full').then(r => setSuppliers(r.data)).catch(() => {})
@@ -35,6 +38,38 @@ export default function SupplierManager({ user }) {
     }
 
     const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
+
+    const openSupplierLedger = async (supplierId) => {
+        try {
+            const res = await API.get(`/suppliers/${supplierId}/ledger`)
+            setLedgerModal(res.data)
+            const bal = Number(res.data?.summary?.balance_payable || 0)
+            setMillPay({ amount_paid: bal > 0 ? bal.toFixed(2) : '', mode: 'bank', reference_number: '', bale_id: '', notes: '' })
+        } catch (err) {
+            showToast(err?.response?.data?.error || 'Could not load supplier ledger', 'error')
+        }
+    }
+
+    const handlePayMill = async (e) => {
+        e.preventDefault()
+        if (!ledgerModal?.supplier?.supplier_id || !millPay.amount_paid) return
+        setPayingMill(true)
+        try {
+            await API.post(`/suppliers/${ledgerModal.supplier.supplier_id}/payments`, {
+                amount_paid: Number(millPay.amount_paid),
+                mode: millPay.mode,
+                reference_number: millPay.reference_number || null,
+                bale_id: millPay.bale_id ? Number(millPay.bale_id) : null,
+                notes: millPay.notes || null,
+            })
+            showToast('Mill payment recorded', 'success')
+            await openSupplierLedger(ledgerModal.supplier.supplier_id)
+        } catch (err) {
+            showToast(err?.response?.data?.error || 'Payment failed', 'error')
+        } finally {
+            setPayingMill(false)
+        }
+    }
 
     const handleSave = async () => {
         if (!form.supplier_name.trim())
@@ -216,6 +251,7 @@ export default function SupplierManager({ user }) {
                             <td><span className={`badge badge-${s.delay_frequency}`}>{s.delay_frequency}</span></td>
                             <td><span className={`badge badge-${s.trend_alignment}`}>{s.trend_alignment}</span></td>
                             <td style={{ display: 'flex', gap: 8 }}>
+                                <button className="btn btn-secondary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => openSupplierLedger(s.supplier_id)}>📒 Ledger</button>
                                 <button className="btn btn-accept" onClick={() => handleEdit(s)}>Edit</button>
                                 <button className="btn btn-decline" onClick={() => handleDelete(s.supplier_id)}>Delete</button>
                             </td>
@@ -307,6 +343,99 @@ export default function SupplierManager({ user }) {
                     </tbody>
                 </table>
             </div>
+
+            {/* Supplier Payables Ledger Modal */}
+            {ledgerModal && (
+                <div className="kt-modal-overlay" onClick={() => setLedgerModal(null)}>
+                    <div className="kt-modal" style={{ maxWidth: 820, width: '95%' }} onClick={e => e.stopPropagation()}>
+                        <div className="kt-modal-header">
+                            <h3>Supplier Payables Ledger — {ledgerModal.supplier?.supplier_name}</h3>
+                            <button className="kt-modal-close" onClick={() => setLedgerModal(null)}>✕</button>
+                        </div>
+                        <div className="kt-modal-body" style={{ padding: '1.25rem' }}>
+                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, marginBottom: 14 }}>
+                                <div style={{ background: '#f8fafc', padding: 10, borderRadius: 8 }}>
+                                    <div style={{ fontSize: 11, color: '#64748b' }}>Total Purchases</div>
+                                    <div style={{ fontSize: 16, fontWeight: 700 }}>NPR {Number(ledgerModal.summary?.total_purchases || 0).toLocaleString('en-IN')}</div>
+                                </div>
+                                <div style={{ background: '#fff7ed', padding: 10, borderRadius: 8 }}>
+                                    <div style={{ fontSize: 11, color: '#9a3412' }}>Debit Notes</div>
+                                    <div style={{ fontSize: 16, fontWeight: 700, color: '#9a3412' }}>- NPR {Number(ledgerModal.summary?.total_debit_notes || 0).toLocaleString('en-IN')}</div>
+                                </div>
+                                <div style={{ background: '#f0fdf4', padding: 10, borderRadius: 8 }}>
+                                    <div style={{ fontSize: 11, color: '#166534' }}>Total Paid</div>
+                                    <div style={{ fontSize: 16, fontWeight: 700, color: '#166534' }}>NPR {Number(ledgerModal.summary?.total_paid || 0).toLocaleString('en-IN')}</div>
+                                </div>
+                                <div style={{ background: '#fef2f2', padding: 10, borderRadius: 8 }}>
+                                    <div style={{ fontSize: 11, color: '#991b1b' }}>Net Balance Payable</div>
+                                    <div style={{ fontSize: 16, fontWeight: 700, color: '#991b1b' }}>NPR {Number(ledgerModal.summary?.balance_payable || 0).toLocaleString('en-IN')}</div>
+                                </div>
+                            </div>
+
+                            <form onSubmit={handlePayMill} style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: '10px 12px', marginBottom: 14 }}>
+                                <div style={{ fontSize: 12, fontWeight: 700, color: '#166534', marginBottom: 6 }}>Record Mill Payment</div>
+                                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                                    <input type="number" step="0.01" min="0.01" className="input" style={{ width: 130 }} placeholder="Amount" required
+                                        value={millPay.amount_paid} onChange={e => setMillPay(p => ({ ...p, amount_paid: e.target.value }))} />
+                                    <select className="input" style={{ width: 110 }} value={millPay.mode} onChange={e => setMillPay(p => ({ ...p, mode: e.target.value }))}>
+                                        <option value="bank">Bank</option>
+                                        <option value="cash">Cash</option>
+                                        <option value="upi">UPI</option>
+                                        <option value="cheque">Cheque</option>
+                                        <option value="mixed">Mixed</option>
+                                    </select>
+                                    <select className="input" style={{ width: 150 }} value={millPay.bale_id} onChange={e => setMillPay(p => ({ ...p, bale_id: e.target.value }))}>
+                                        <option value="">General Account</option>
+                                        {(ledgerModal.bales || []).map(b => <option key={b.bale_id} value={b.bale_id}>{b.bale_code}</option>)}
+                                    </select>
+                                    <input className="input" style={{ flex: 1, minWidth: 140 }} placeholder="NEFT / RTGS / Cheque #"
+                                        value={millPay.reference_number} onChange={e => setMillPay(p => ({ ...p, reference_number: e.target.value }))} />
+                                    <button type="submit" className="btn btn-primary" disabled={payingMill}>
+                                        {payingMill ? 'Saving…' : 'Pay Mill'}
+                                    </button>
+                                </div>
+                            </form>
+
+                            <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>Mill Bales & Debit Notes ({ledgerModal.bales?.length || 0})</div>
+                            <table className="detail-table" style={{ width: '100%', fontSize: 12, marginBottom: 14 }}>
+                                <thead><tr><th>Bale</th><th>Arrival</th><th>Category</th><th>Cost + Transport</th><th>Debit Note</th><th>Status</th></tr></thead>
+                                <tbody>
+                                    {(ledgerModal.bales || []).map(b => (
+                                        <tr key={b.bale_id}>
+                                            <td><strong>{b.bale_code}</strong></td>
+                                            <td>{String(b.arrival_date).slice(0, 10)}</td>
+                                            <td>{b.fabric_category}</td>
+                                            <td>NPR {(Number(b.purchase_cost || 0) + Number(b.transport_cost || 0)).toLocaleString('en-IN')}</td>
+                                            <td style={{ color: '#9a3412' }}>{Number(b.debit_note_amount || 0) > 0 ? `- NPR ${Number(b.debit_note_amount).toLocaleString('en-IN')}` : '—'}</td>
+                                            <td>{b.status}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+
+                            {(ledgerModal.payments || []).length > 0 && (
+                                <>
+                                    <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>Mill Payments ({ledgerModal.payments.length})</div>
+                                    <table className="detail-table" style={{ width: '100%', fontSize: 12 }}>
+                                        <thead><tr><th>Date</th><th>Bale</th><th>Mode</th><th>Ref #</th><th>Amount</th></tr></thead>
+                                        <tbody>
+                                            {ledgerModal.payments.map(p => (
+                                                <tr key={p.supplier_payment_id}>
+                                                    <td>{String(p.payment_date).slice(0, 10)}</td>
+                                                    <td>{p.bale_code || 'General'}</td>
+                                                    <td style={{ textTransform: 'uppercase' }}>{p.mode}</td>
+                                                    <td>{p.reference_number || '—'}</td>
+                                                    <td style={{ fontWeight: 700, color: '#166534' }}>NPR {Number(p.amount_paid).toLocaleString('en-IN')}</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     )
 }

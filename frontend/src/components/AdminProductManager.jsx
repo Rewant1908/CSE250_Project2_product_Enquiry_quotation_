@@ -1,9 +1,14 @@
 import { useEffect, useState } from 'react'
 import API from '../api'
 
+const emptyForm = {
+    product_name: '', category: '', base_price: '',
+    hsn_code: '', min_order_qty: '1', bale_price: '', cut_price: ''
+}
+
 export default function AdminProductManager({ user }) {
     const [products, setProducts] = useState([])
-    const [form, setForm]         = useState({ product_name: '', category: '', base_price: '' })
+    const [form, setForm]         = useState(emptyForm)
     const [editId, setEditId]     = useState(null)
     const [toast, setToast]       = useState(null)
 
@@ -21,14 +26,21 @@ export default function AdminProductManager({ user }) {
         if (!form.product_name || !form.category || !form.base_price)
             return showToast('All fields are required', 'error')
         try {
-            const payload = { ...form, base_price: parseFloat(form.base_price), user_id: user?.user_id }
+            const payload = {
+                ...form,
+                base_price: parseFloat(form.base_price),
+                min_order_qty: form.min_order_qty ? parseFloat(form.min_order_qty) : 1,
+                bale_price: form.bale_price ? parseFloat(form.bale_price) : null,
+                cut_price: form.cut_price ? parseFloat(form.cut_price) : null,
+                user_id: user?.user_id
+            }
             const res = editId
                 ? await API.put(`/products/${editId}`, payload)
                 : await API.post('/products', payload)
             const data = res.data
             if (data.success || data.product_id) {
                 showToast(editId ? 'Product updated!' : 'Product added!', 'success')
-                setForm({ product_name: '', category: '', base_price: '' })
+                setForm(emptyForm)
                 setEditId(null)
                 load()
             } else {
@@ -41,7 +53,15 @@ export default function AdminProductManager({ user }) {
 
     const handleEdit = (p) => {
         setEditId(p.product_id)
-        setForm({ product_name: p.product_name, category: p.category, base_price: p.base_price })
+        setForm({
+            product_name: p.product_name,
+            category: p.category,
+            base_price: p.base_price,
+            hsn_code: p.hsn_code || '',
+            min_order_qty: p.min_order_qty != null ? String(p.min_order_qty) : '1',
+            bale_price: p.bale_price != null ? String(p.bale_price) : '',
+            cut_price: p.cut_price != null ? String(p.cut_price) : '',
+        })
     }
 
     const handleDelete = async (id) => {
@@ -87,9 +107,29 @@ export default function AdminProductManager({ user }) {
                     </select>
                 </div>
                 <div className="form-group">
-                    <label>Base Price (NPR/m)</label>
+                    <label>Than Rate / Base Price (NPR/m)</label>
                     <input type="number" placeholder="e.g. 450" value={form.base_price}
                         onChange={e => setForm({ ...form, base_price: e.target.value })} />
+                </div>
+                <div className="form-group">
+                    <label>Bale Rate (NPR/m)</label>
+                    <input type="number" placeholder="Bulk bale rate" value={form.bale_price}
+                        onChange={e => setForm({ ...form, bale_price: e.target.value })} />
+                </div>
+                <div className="form-group">
+                    <label>Cut-Piece Rate (NPR/m)</label>
+                    <input type="number" placeholder="Small cut rate" value={form.cut_price}
+                        onChange={e => setForm({ ...form, cut_price: e.target.value })} />
+                </div>
+                <div className="form-group">
+                    <label>HSN Code</label>
+                    <input placeholder="e.g. 5208" value={form.hsn_code}
+                        onChange={e => setForm({ ...form, hsn_code: e.target.value })} />
+                </div>
+                <div className="form-group">
+                    <label>MOQ (meters)</label>
+                    <input type="number" min="1" step="0.5" placeholder="1" value={form.min_order_qty}
+                        onChange={e => setForm({ ...form, min_order_qty: e.target.value })} />
                 </div>
                 <div className="form-group" style={{ justifyContent: 'flex-end' }}>
                     <label>&nbsp;</label>
@@ -98,7 +138,7 @@ export default function AdminProductManager({ user }) {
                             {editId ? 'Update' : 'Add Product'}
                         </button>
                         {editId && (
-                            <button className="btn btn-logout" onClick={() => { setEditId(null); setForm({ product_name: '', category: '', base_price: '' }) }}>
+                            <button className="btn btn-logout" onClick={() => { setEditId(null); setForm(emptyForm) }}>
                                 Cancel
                             </button>
                         )}
@@ -108,7 +148,7 @@ export default function AdminProductManager({ user }) {
 
             <table>
                 <thead>
-                <tr><th>ID</th><th>Product</th><th>Category</th><th>Price (NPR/m)</th><th>Actions</th></tr>
+                <tr><th>ID</th><th>Product</th><th>Category</th><th>HSN</th><th>MOQ</th><th>Bale / Than / Cut (NPR/m)</th><th>Actions</th></tr>
                 </thead>
                 <tbody>
                 {products.map(p => (
@@ -116,7 +156,15 @@ export default function AdminProductManager({ user }) {
                         <td>#{p.product_id}</td>
                         <td>{p.product_name}</td>
                         <td><span className={`badge badge-${p.category?.toLowerCase().replace(' ', '-')}`}>{p.category}</span></td>
-                        <td className="price-accent">NPR {Number(p.base_price).toFixed(2)}</td>
+                        <td style={{ fontFamily: 'monospace', fontSize: 12 }}>{p.hsn_code || '—'}</td>
+                        <td>{Number(p.min_order_qty || 1).toFixed(0)} m</td>
+                        <td className="price-accent" style={{ fontSize: 13 }}>
+                            <span>{p.bale_price ? `${Number(p.bale_price).toFixed(0)}` : '—'}</span>
+                            {' / '}
+                            <strong>{Number(p.base_price).toFixed(2)}</strong>
+                            {' / '}
+                            <span>{p.cut_price ? `${Number(p.cut_price).toFixed(0)}` : '—'}</span>
+                        </td>
                         <td style={{ display: 'flex', gap: '8px' }}>
                             <button className="btn btn-accept" onClick={() => handleEdit(p)}>Edit</button>
                             <button className="btn btn-decline" onClick={() => handleDelete(p.product_id)}>Delete</button>

@@ -136,8 +136,9 @@ export const inventoryTools = [
       const orgId = getOrgId(1)
       const term = `%${args.search_term}%`
       const rows = await db.query(
-        `SELECT t.than_id, t.fabric_type, t.color, t.design,
-                t.remaining_stock, t.status, t.movement_speed,
+        `SELECT t.than_id, t.than_code, t.fabric_type, t.color, t.design,
+                t.shade_lot, t.width_inches, t.shrinkage_pct, t.is_remnant,
+                t.warehouse_location, t.remaining_stock, t.status, t.movement_speed,
                 p.product_name, p.category,
                 t.cost_per_meter, t.selling_price,
                 t.updated_at
@@ -145,12 +146,12 @@ export const inventoryTools = [
          JOIN   products p ON p.product_id = t.product_id
          WHERE  (p.product_name LIKE ? OR p.category LIKE ?
               OR t.fabric_type LIKE ? OR t.color LIKE ? OR t.design LIKE ?
-              OR t.than_code LIKE ?)
+              OR t.than_code LIKE ? OR COALESCE(t.shade_lot, '') LIKE ?)
            AND  t.status NOT IN ('sold', 'sold_out')
            AND  t.organization_id = ?
          ORDER  BY t.remaining_stock DESC
          LIMIT  30`,
-        [term, term, term, term, term, term, orgId]
+        [term, term, term, term, term, term, term, orgId]
       )
       return { results: rows, search_term: args.search_term, count: rows.length }
     },
@@ -206,4 +207,41 @@ export const inventoryTools = [
       return { movements: rows, count: rows.length }
     },
   },
+
+  {
+    name: 'transfer_than_location',
+    description: 'Move a fabric roll (than) to a different warehouse rack/location and record an inventory transfer log.',
+    parameters: {
+      type: 'object',
+      properties: {
+        than_id:     { type: 'number', description: 'Than ID to transfer.' },
+        to_location: { type: 'string', description: 'New warehouse rack or shelf location (e.g. Rack-B3).' },
+        notes:       { anyOf: [{ type: 'string' }, { type: 'null' }] }
+      },
+      required: ['than_id', 'to_location']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const [than] = await db.query(
+        `SELECT than_id, than_code, warehouse_location, remaining_stock
+         FROM thans WHERE than_id = ? AND organization_id = ?`,
+        [args.than_id, orgId]
+      )
+      if (!than) return { error: `Than #${args.than_id} not found` }
+      const fromLoc = than.warehouse_location || null
+      const toLoc = args.to_location.trim()
+      await db.query(
+        `UPDATE thans SET warehouse_location = ?, updated_at = NOW() WHERE than_id = ? AND organization_id = ?`,
+        [toLoc, args.than_id, orgId]
+      )
+      const qty = Number(than.remaining_stock) > 0 ? Number(than.remaining_stock) : 1
+      await db.query(
+        `INSERT INTO inventory_movements
+            (organization_id, than_id, movement_type, quantity, from_location, to_location, reference_type, reference_id, notes, movement_date)
+         VALUES (?, ?, 'transfer', ?, ?, ?, 'rack_transfer', ?, ?, NOW())`,
+        [orgId, args.than_id, qty, fromLoc, toLoc, args.than_id, args.notes || `Transferred ${fromLoc || 'unassigned'} -> ${toLoc}`]
+      )
+      return { success: true, than_id: args.than_id, than_code: than.than_code, from_location: fromLoc, to_location: toLoc }
+    }
+  }
 ]

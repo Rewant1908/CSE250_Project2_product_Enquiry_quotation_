@@ -28,16 +28,20 @@ router.get('/thans',
     cache((req) => `thans:${JSON.stringify(req.query)}`, 30),
     async (req, res) => {
         const orgId = currentOrgId(req);
-        const { fabric_type, color, design, movement_speed, status, min_stock } = req.query;
+        const { fabric_type, color, design, movement_speed, status, min_stock, shade_lot, remnants_only } = req.query;
         const clauses = ['t.organization_id = ?'];
         const params  = [orgId];
 
         if (fabric_type)    { clauses.push('t.fabric_type    LIKE ?'); params.push(`%${fabric_type}%`); }
         if (color)          { clauses.push('t.color          LIKE ?'); params.push(`%${color}%`); }
         if (design)         { clauses.push('t.design         LIKE ?'); params.push(`%${design}%`); }
+        if (shade_lot)      { clauses.push('t.shade_lot      LIKE ?'); params.push(`%${shade_lot}%`); }
         if (movement_speed) { clauses.push('t.movement_speed  = ?');  params.push(movement_speed); }
         if (status)         { clauses.push('t.status          = ?');  params.push(status); }
         if (min_stock)      { clauses.push('t.remaining_stock >= ?'); params.push(Number(min_stock)); }
+        if (remnants_only === 'true' || remnants_only === '1') {
+            clauses.push('(t.is_remnant = 1 OR (t.remaining_stock > 0 AND t.remaining_stock < 3))');
+        }
 
         const where = `WHERE ${clauses.join(' AND ')}`;
         let conn;
@@ -45,7 +49,8 @@ router.get('/thans',
             conn = await pool.getConnection();
             const rows = await conn.query(
                 `SELECT t.than_id, t.than_code, t.bale_id, t.fabric_type, t.color, t.design,
-                        t.gsm, t.meter_length, t.remaining_stock, t.cost_per_meter,
+                        t.gsm, t.shade_lot, t.width_inches, t.shrinkage_pct, t.finish_type, t.is_remnant,
+                        t.meter_length, t.remaining_stock, t.cost_per_meter,
                         t.selling_price, t.warehouse_location, t.movement_speed, t.status,
                         t.image_url,
                         ROUND(t.selling_price - t.cost_per_meter, 2) AS margin_per_meter,
@@ -96,6 +101,170 @@ router.post('/thans/:id/image', checkPermission('MANAGE_PRODUCTS'), async (req, 
         res.json({ success: true, than_id: thanId, image_url: image_url.trim() });
     } catch (err) {
         logger.error({ err }, '[thans] POST /:id/image');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── GET /api/operations/thans/:id/movements ───────────────────────────────────
+router.get('/thans/:id/movements', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        const thanId = Number(req.params.id);
+        conn = await pool.getConnection();
+        const [than] = await conn.query(
+            `SELECT than_id, than_code, remaining_stock, warehouse_location, status, is_remnant
+             FROM thans WHERE than_id = ? AND organization_id = ?`,
+            [thanId, orgId]
+        );
+        if (!than) return res.status(404).json({ error: 'Than not found' });
+
+        const movements = await conn.query(
+            `SELECT movement_id, movement_type, quantity, from_location, to_location,
+                    reference_type, reference_id, notes, movement_date
+             FROM inventory_movements
+             WHERE than_id = ? AND organization_id = ?
+             ORDER BY movement_date DESC, movement_id DESC
+             LIMIT 30`,
+            [thanId, orgId]
+        );
+        res.json({ than, movements });
+    } catch (err) {
+        logger.error({ err }, '[thans] GET /:id/movements');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/operations/thans/:id/transfer — Rack-to-rack relocation ─────────
+router.post('/thans/:id/transfer', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
+    const { to_location, notes } = req.body;
+    const thanId = Number(req.params.id);
+    if (!to_location?.trim()) return res.status(400).json({ error: 'to_location is required' });
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        const [than] = await conn.query(
+            `SELECT than_id, than_code, warehouse_location, remaining_stock
+             FROM thans WHERE than_id = ? AND organization_id = ? FOR UPDATE`,
+            [thanId, orgId]
+        );
+        if (!than) { await conn.rollback(); return res.status(404).json({ error: 'Than not found' }); }
+
+        const fromLoc = than.warehouse_location || null;
+        const toLoc = to_location.trim();
+        await conn.query(
+            `UPDATE thans SET warehouse_location = ?, updated_at = NOW()
+             WHERE than_id = ? AND organization_id = ?`,
+            [toLoc, thanId, orgId]
+        );
+
+        const moveQty = Number(than.remaining_stock) > 0 ? Number(than.remaining_stock) : 1;
+        await conn.query(
+            `INSERT INTO inventory_movements
+                (organization_id, than_id, movement_type, quantity, from_location, to_location,
+                 reference_type, reference_id, notes, movement_date)
+             VALUES (?, ?, 'transfer', ?, ?, ?, 'rack_transfer', ?, ?, current_timestamp())`,
+            [orgId, thanId, moveQty, fromLoc, toLoc, thanId, notes?.trim() || `Moved from ${fromLoc || 'unassigned'} to ${toLoc}`]
+        );
+
+        await conn.commit();
+        flush(`t:${orgId}:thans:*`).catch(() => {});
+        flush('thans:*').catch(() => {});
+        flush(`t:${orgId}:dashboard`).catch(() => {});
+        res.json({ success: true, than_id: thanId, from_location: fromLoc, to_location: toLoc });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[thans] POST /:id/transfer');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/operations/thans/:id/adjust — Shrinkage, damage, audit, remnant ─
+router.post('/thans/:id/adjust', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
+    const { adjustment_type = 'adjustment', new_stock, deduct_meters, mark_remnant, notes } = req.body;
+    const thanId = Number(req.params.id);
+    const validTypes = ['adjustment', 'damage', 'return'];
+    const dbMoveType = validTypes.includes(adjustment_type) ? adjustment_type : 'adjustment';
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        const [than] = await conn.query(
+            `SELECT than_id, than_code, remaining_stock, warehouse_location, status, is_remnant
+             FROM thans WHERE than_id = ? AND organization_id = ? FOR UPDATE`,
+            [thanId, orgId]
+        );
+        if (!than) { await conn.rollback(); return res.status(404).json({ error: 'Than not found' }); }
+
+        const oldStock = Number(than.remaining_stock);
+        let targetStock = oldStock;
+        if (deduct_meters !== undefined && deduct_meters !== null && deduct_meters !== '') {
+            targetStock = Math.max(0, Math.round((oldStock - Number(deduct_meters)) * 100) / 100);
+        } else if (new_stock !== undefined && new_stock !== null && new_stock !== '') {
+            targetStock = Math.max(0, Math.round(Number(new_stock) * 100) / 100);
+        }
+
+        const delta = Math.round((targetStock - oldStock) * 100) / 100;
+        const nextRemnant = mark_remnant !== undefined
+            ? (mark_remnant ? 1 : 0)
+            : (targetStock > 0 && targetStock < 3 ? 1 : than.is_remnant);
+
+        let nextStatus = than.status;
+        if (targetStock <= 0) {
+            nextStatus = dbMoveType === 'damage' ? 'damaged' : 'sold_out';
+        } else if (than.status === 'sold_out' || than.status === 'damaged') {
+            nextStatus = 'available';
+        }
+
+        await conn.query(
+            `UPDATE thans
+             SET remaining_stock = ?, status = ?, is_remnant = ?, updated_at = NOW()
+             WHERE than_id = ? AND organization_id = ?`,
+            [targetStock, nextStatus, nextRemnant, thanId, orgId]
+        );
+
+        const loggedQty = Math.abs(delta) > 0 ? Math.abs(delta) : 0.01;
+        const signPrefix = delta > 0 ? `+${delta}m` : (delta < 0 ? `${delta}m` : '0m');
+        await conn.query(
+            `INSERT INTO inventory_movements
+                (organization_id, than_id, movement_type, quantity, from_location, to_location,
+                 reference_type, reference_id, notes, movement_date)
+             VALUES (?, ?, ?, ?, ?, NULL, 'stock_adjustment', ?, ?, current_timestamp())`,
+            [
+                orgId,
+                thanId,
+                dbMoveType,
+                loggedQty,
+                than.warehouse_location || null,
+                thanId,
+                `${dbMoveType} (${signPrefix}, old=${oldStock}m -> new=${targetStock}m)${notes?.trim() ? ': ' + notes.trim() : ''}`,
+            ]
+        );
+
+        await conn.commit();
+        flush(`t:${orgId}:thans:*`).catch(() => {});
+        flush('thans:*').catch(() => {});
+        flush(`t:${orgId}:dashboard`).catch(() => {});
+        flush('dashboard').catch(() => {});
+
+        res.json({
+            success: true,
+            than_id: thanId,
+            old_stock: oldStock,
+            new_stock: targetStock,
+            status: nextStatus,
+            is_remnant: Boolean(nextRemnant),
+        });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[thans] POST /:id/adjust');
         res.status(500).json({ error: err.message });
     } finally { if (conn) conn.release(); }
 });
@@ -292,24 +461,30 @@ function computeRolling(rows) {
 // server.js mounts this router at /api/inventory — so Express strips that prefix.
 // The route must be /search (not /inventory/search) to match /api/inventory/search.
 router.get('/search', async (req, res) => {
-    const orgId    = currentOrgId(req);
-    const q        = String(req.query.q || '').trim();
-    const maxPrice = req.query.max_price ? Number(req.query.max_price) : null;
-    const params   = [orgId];
-    const clauses  = ['t.remaining_stock > 0', 't.organization_id = ?'];
+    const orgId        = currentOrgId(req);
+    const q            = String(req.query.q || '').trim();
+    const maxPrice     = req.query.max_price ? Number(req.query.max_price) : null;
+    const remnantsOnly = req.query.remnants_only === 'true' || req.query.remnants_only === '1';
+    const params       = [orgId];
+    const clauses      = ['t.remaining_stock > 0', 't.organization_id = ?'];
     if (q) {
         clauses.push(`(t.than_code LIKE ? OR t.fabric_type LIKE ? OR t.color LIKE ?
-            OR t.design LIKE ? OR COALESCE(p.category, '') LIKE ? OR t.warehouse_location LIKE ?)`);
+            OR t.design LIKE ? OR COALESCE(t.shade_lot, '') LIKE ?
+            OR COALESCE(p.category, '') LIKE ? OR t.warehouse_location LIKE ?)`);
         const like = `%${q}%`;
-        params.push(like, like, like, like, like, like);
+        params.push(like, like, like, like, like, like, like);
     }
     if (maxPrice !== null && !isNaN(maxPrice)) { clauses.push('t.selling_price <= ?'); params.push(maxPrice); }
+    if (remnantsOnly) {
+        clauses.push('(t.is_remnant = 1 OR t.remaining_stock < 3)');
+    }
     let conn;
     try {
         conn = await pool.getConnection();
         const rows = await conn.query(
             `SELECT t.than_id, t.than_code, t.fabric_type, t.color, t.design,
-                    t.gsm, t.remaining_stock, t.selling_price, t.cost_per_meter,
+                    t.gsm, t.shade_lot, t.width_inches, t.shrinkage_pct, t.finish_type, t.is_remnant,
+                    t.remaining_stock, t.selling_price, t.cost_per_meter,
                     t.warehouse_location, t.movement_speed, t.image_url,
                     ROUND(t.selling_price - t.cost_per_meter, 2) AS margin_per_meter,
                     p.product_name, p.category

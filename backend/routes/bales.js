@@ -58,11 +58,14 @@ router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
         conn = await pool.getConnection();
         const rows = await conn.query(
             `SELECT b.bale_id, b.bale_code, b.arrival_date, b.fabric_category,
-                    b.purchase_cost, b.transport_cost, b.total_rolls, b.status,
+                    b.purchase_cost, b.transport_cost,
+                    ROUND(b.purchase_cost + b.transport_cost, 2) AS total_landed_cost,
+                    b.total_rolls, b.status,
                     b.purchase_invoice,
                     s.supplier_name,
                     COALESCE(b.factory_name, s.factory_name) AS factory_name,
                     COUNT(t.than_id) AS thans_created,
+                    COALESCE(SUM(t.meter_length), 0) AS total_meters,
                     COALESCE(SUM(t.remaining_stock), 0) AS total_remaining
              FROM bales b
              LEFT JOIN suppliers s ON b.supplier_id = s.supplier_id AND s.organization_id = b.organization_id
@@ -147,16 +150,24 @@ router.post('/:id/thans', checkPermission('MANAGE_PRODUCTS'), invalidate('dashbo
             }
 
             const meterLength = Number(t.meter_length);
+            const isRemnant = t.is_remnant ? 1 : (meterLength < 3 ? 1 : 0);
             const result = await conn.query(
                 `INSERT INTO thans
                     (organization_id, than_code, bale_id, product_id, fabric_type, color, design, gsm,
+                     shade_lot, width_inches, shrinkage_pct, finish_type, is_remnant,
                      meter_length, cost_per_meter, selling_price, remaining_stock,
                      warehouse_location, movement_speed, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', 'available')`,
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', 'available')`,
                 [
                     orgId, t.than_code.trim(), baleId, t.product_id || null,
                     t.fabric_type.trim(), t.color?.trim() || null, t.design?.trim() || null,
-                    t.gsm ? Number(t.gsm) : null, meterLength,
+                    t.gsm ? Number(t.gsm) : null,
+                    t.shade_lot?.trim() || null,
+                    t.width_inches !== undefined && t.width_inches !== '' && t.width_inches !== null ? Number(t.width_inches) : null,
+                    t.shrinkage_pct !== undefined && t.shrinkage_pct !== '' && t.shrinkage_pct !== null ? Number(t.shrinkage_pct) : null,
+                    t.finish_type?.trim() || null,
+                    isRemnant,
+                    meterLength,
                     Number(t.cost_per_meter), Number(t.selling_price), meterLength,
                     t.warehouse_location?.trim() || null
                 ]
@@ -199,12 +210,14 @@ router.get('/:id/thans', checkPermission('VIEW_OPERATIONS'), async (req, res) =>
         conn = await pool.getConnection();
         const rows = await conn.query(
             `SELECT t.than_id, t.than_code, t.fabric_type, t.color, t.design,
-                    t.gsm, t.meter_length, t.cost_per_meter, t.selling_price,
+                    t.gsm, t.shade_lot, t.width_inches, t.shrinkage_pct, t.finish_type, t.is_remnant,
+                    t.meter_length, t.cost_per_meter, t.selling_price,
                     t.remaining_stock, t.warehouse_location, t.movement_speed,
-                    t.status, p.product_name, p.category,
+                    t.status, p.product_name, p.category, b.bale_code,
                     ROUND(t.selling_price - t.cost_per_meter, 2) AS margin_per_meter
              FROM thans t
              LEFT JOIN products p ON t.product_id = p.product_id AND p.organization_id = t.organization_id
+             LEFT JOIN bales    b ON t.bale_id    = b.bale_id    AND b.organization_id = t.organization_id
              WHERE t.bale_id = ? AND t.organization_id = ?
              ORDER BY t.than_id`,
             [baleId, orgId]

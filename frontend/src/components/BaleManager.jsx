@@ -11,9 +11,28 @@ const emptyBaleForm = {
 
 const emptyThanRow = () => ({
     than_code: '', fabric_type: '', color: '', design: '', gsm: '',
+    shade_lot: '', width_inches: '', shrinkage_pct: '', finish_type: '',
     meter_length: '', cost_per_meter: '', selling_price: '',
     warehouse_location: '', product_id: ''
 })
+
+function RollBarcodeSvg({ code = '' }) {
+    const bits = String(code).split('').flatMap(ch => {
+        const n = ch.charCodeAt(0)
+        return [1, (n & 1) ? 2 : 1, 1, (n & 2) ? 2 : 1, 1, (n & 4) ? 2 : 1]
+    })
+    let x = 2
+    const rects = []
+    bits.forEach((w, i) => {
+        if (i % 2 === 0) rects.push(<rect key={i} x={x} y={0} width={w * 1.4} height={26} fill="#111827" />)
+        x += w * 1.5
+    })
+    return (
+        <svg viewBox={`0 0 ${Math.max(x + 2, 40)} 28`} style={{ width: '100%', height: 28, display: 'block' }}>
+            {rects}
+        </svg>
+    )
+}
 
 function marginPct(cost, sell) {
     const c = Number(cost), s = Number(sell)
@@ -51,6 +70,7 @@ function BaleManagerInner({ user }) {
     const [submittingThan, setSubmittingThan] = useState(false)
     const [loadingThans, setLoadingThans]     = useState(false)
     const [fetchError, setFetchError]         = useState('')
+    const [tagModalBale, setTagModalBale]     = useState(null)
 
     // authHeader defined first — before any useCallback that needs it
     const authHeader = useCallback(
@@ -131,6 +151,18 @@ function BaleManagerInner({ user }) {
     const addThanRow    = () => setThanRows(prev => [...prev, emptyThanRow()])
     const removeThanRow = idx => setThanRows(prev => prev.filter((_, i) => i !== idx))
 
+    const allocateLandedCost = (bale) => {
+        const totalMeters = thanRows.reduce((s, r) => s + (Number(r.meter_length) || 0), 0)
+        const landedTotal = Number(bale.purchase_cost || 0) + Number(bale.transport_cost || 0)
+        if (!totalMeters || totalMeters <= 0) {
+            return setThanError('Enter meter_length on rows first to allocate landed cost/m.')
+        }
+        const costPerM = (landedTotal / totalMeters).toFixed(2)
+        setThanError('')
+        setThanRows(prev => prev.map(r => ({ ...r, cost_per_meter: costPerM })))
+        setThanSuccess(`⚡ Allocated landed cost NPR ${costPerM}/m across ${totalMeters}m (Purchase + Transport).`)
+    }
+
     const handleSubmitThans = async (baleId) => {
         setThanError('')
         setThanSuccess('')
@@ -149,7 +181,15 @@ function BaleManagerInner({ user }) {
         try {
             const res = await API.post(
                 `/bales/${baleId}/thans`,
-                { thans: thanRows.map(t => ({ ...t, product_id: t.product_id || null, gsm: t.gsm ? Number(t.gsm) : null })) },
+                {
+                    thans: thanRows.map(t => ({
+                        ...t,
+                        product_id: t.product_id || null,
+                        gsm: t.gsm ? Number(t.gsm) : null,
+                        width_inches: t.width_inches ? Number(t.width_inches) : null,
+                        shrinkage_pct: t.shrinkage_pct ? Number(t.shrinkage_pct) : null,
+                    }))
+                },
                 { headers: authHeader() }
             )
             setThanSuccess(`✓ ${res.data.inserted} than(s) added successfully`)
@@ -225,12 +265,14 @@ function BaleManagerInner({ user }) {
                                     <span>📅 {bale.arrival_date?.slice(0,10)}</span>
                                     <span>📦 {bale.thans_created} thans</span>
                                     <span>🧵 {Number(bale.total_remaining).toFixed(1)} m left</span>
-                                    <span>💰 NPR {Number(bale.purchase_cost).toLocaleString()}</span>
+                                    <span>💰 Landed: NPR {Number(bale.total_landed_cost ?? (Number(bale.purchase_cost || 0) + Number(bale.transport_cost || 0))).toLocaleString()}</span>
                                     <span style={{ padding: '2px 10px', borderRadius: 12, fontSize: 12, fontWeight: 600, background: bale.status==='opened'?'#22c55e22':'#6366f122', color: bale.status==='opened'?'#16a34a':'#4f46e5' }}>{bale.status}</span>
                                 </div>
-                                <button className="btn btn-secondary" style={{ fontSize: 13, padding: '4px 14px' }} onClick={() => toggleExpand(bale.bale_id)}>
-                                    {expandedBale === bale.bale_id ? 'Collapse ▲' : 'View / Add Thans ▼'}
-                                </button>
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                    <button className="btn btn-secondary" style={{ fontSize: 13, padding: '4px 14px' }} onClick={() => toggleExpand(bale.bale_id)}>
+                                        {expandedBale === bale.bale_id ? 'Collapse ▲' : 'View / Add Thans ▼'}
+                                    </button>
+                                </div>
                             </div>
 
                             {expandedBale === bale.bale_id && (
@@ -238,19 +280,35 @@ function BaleManagerInner({ user }) {
                                     {loadingThans ? <p style={{ color: 'var(--color-text-muted)' }}>Loading thans...</p>
                                     : baleThans[bale.bale_id]?.length > 0 ? (
                                         <div style={{ overflowX: 'auto', marginBottom: '1.5rem' }}>
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                                                <strong style={{ fontSize: 13 }}>Existing Thans ({baleThans[bale.bale_id].length})</strong>
+                                                <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '3px 10px' }}
+                                                    onClick={() => setTagModalBale({ bale, thans: baleThans[bale.bale_id] })}>
+                                                    🏷 Print Roll Stickers
+                                                </button>
+                                            </div>
                                             <table style={{ width: '100%', fontSize: 13, borderCollapse: 'collapse' }}>
                                                 <thead><tr style={{ background: 'var(--color-surface-offset)', textAlign: 'left' }}>
-                                                    {['Code','Type','Color','Design','Meters','Cost/m','Sell/m','Margin%','Location','Speed'].map(h => <th key={h} style={{ padding: '6px 8px', whiteSpace: 'nowrap' }}>{h}</th>)}
+                                                    {['Code','Type','Color / Design','Shade / Width','Shrink%','Meters','Cost/m','Sell/m','Margin%','Location','Speed'].map(h => <th key={h} style={{ padding: '6px 8px', whiteSpace: 'nowrap' }}>{h}</th>)}
                                                 </tr></thead>
                                                 <tbody>
                                                     {baleThans[bale.bale_id].map(t => {
                                                         const mp = marginPct(t.cost_per_meter, t.selling_price)
                                                         return (
                                                             <tr key={t.than_id} style={{ borderBottom: '1px solid var(--color-border)' }}>
-                                                                <td style={{ padding: '5px 8px' }}>{t.than_code}</td>
-                                                                <td style={{ padding: '5px 8px' }}>{t.fabric_type}</td>
-                                                                <td style={{ padding: '5px 8px' }}>{t.color||'-'}</td>
-                                                                <td style={{ padding: '5px 8px' }}>{t.design||'-'}</td>
+                                                                <td style={{ padding: '5px 8px', fontWeight: 600 }}>
+                                                                    {t.than_code}
+                                                                    {(t.is_remnant === 1 || (Number(t.remaining_stock) > 0 && Number(t.remaining_stock) < 3)) && (
+                                                                        <span style={{ marginLeft: 4, background: '#fef3c7', color: '#92400e', fontSize: 10, padding: '1px 5px', borderRadius: 6 }}>Remnant</span>
+                                                                    )}
+                                                                </td>
+                                                                <td style={{ padding: '5px 8px' }}>{t.fabric_type}{t.finish_type ? ` (${t.finish_type})` : ''}</td>
+                                                                <td style={{ padding: '5px 8px' }}>{[t.color, t.design].filter(Boolean).join(' / ') || '-'}</td>
+                                                                <td style={{ padding: '5px 8px', fontSize: 12 }}>
+                                                                    {t.shade_lot ? `Lot ${t.shade_lot}` : '—'}
+                                                                    {t.width_inches ? ` · ${t.width_inches}"` : ''}
+                                                                </td>
+                                                                <td style={{ padding: '5px 8px', textAlign: 'right' }}>{t.shrinkage_pct != null ? `${t.shrinkage_pct}%` : '—'}</td>
                                                                 <td style={{ padding: '5px 8px', textAlign:'right' }}>{Number(t.remaining_stock).toFixed(1)}</td>
                                                                 <td style={{ padding: '5px 8px', textAlign:'right' }}>{Number(t.cost_per_meter).toFixed(2)}</td>
                                                                 <td style={{ padding: '5px 8px', textAlign:'right' }}>{Number(t.selling_price).toFixed(2)}</td>
@@ -267,9 +325,9 @@ function BaleManagerInner({ user }) {
 
                                     <h4 style={{ marginBottom: '.7rem' }}>Add Thans</h4>
                                     <div style={{ overflowX: 'auto' }}>
-                                        <table style={{ width: '100%', fontSize: 13, borderCollapse: 'collapse', minWidth: 900 }}>
+                                        <table style={{ width: '100%', fontSize: 13, borderCollapse: 'collapse', minWidth: 1120 }}>
                                             <thead><tr style={{ background: 'var(--color-surface-offset)' }}>
-                                                {['Code *','Type *','Color','Design','GSM','Meters *','Cost/m *','Sell/m *','Margin%','Loc','Product',''].map(h => <th key={h} style={{ padding: '6px 6px', textAlign:'left', whiteSpace:'nowrap' }}>{h}</th>)}
+                                                {['Code *','Type *','Color','Design','Shade Lot','Width"','Shrink%','Finish','GSM','Meters *','Cost/m *','Sell/m *','Margin%','Loc','Product',''].map(h => <th key={h} style={{ padding: '6px 6px', textAlign:'left', whiteSpace:'nowrap' }}>{h}</th>)}
                                             </tr></thead>
                                             <tbody>
                                                 {thanRows.map((row, idx) => {
@@ -279,7 +337,7 @@ function BaleManagerInner({ user }) {
                                                             <input type={type} step={type==='number'?'0.01':undefined} value={row[field]}
                                                                 onChange={e => handleThanChange(idx, field, e.target.value)}
                                                                 placeholder={ph}
-                                                                style={{ width: '100%', minWidth: type==='number'?70:75, padding: '4px 6px', border: '1px solid var(--color-border)', borderRadius: 4, background: 'var(--color-surface)', color: 'var(--color-text)', fontSize: 13 }} />
+                                                                style={{ width: '100%', minWidth: type==='number'?64:70, padding: '4px 6px', border: '1px solid var(--color-border)', borderRadius: 4, background: 'var(--color-surface)', color: 'var(--color-text)', fontSize: 12 }} />
                                                         </td>
                                                     )
                                                     return (
@@ -288,6 +346,10 @@ function BaleManagerInner({ user }) {
                                                             {inp('fabric_type','Cotton')}
                                                             {inp('color','White')}
                                                             {inp('design','Plain')}
+                                                            {inp('shade_lot','L-04')}
+                                                            {inp('width_inches','58','number')}
+                                                            {inp('shrinkage_pct','2.5','number')}
+                                                            {inp('finish_type','Mercerized')}
                                                             {inp('gsm','180','number')}
                                                             {inp('meter_length','50','number')}
                                                             {inp('cost_per_meter','0.00','number')}
@@ -314,6 +376,9 @@ function BaleManagerInner({ user }) {
                                     </div>
                                     <div style={{ marginTop: '.8rem', display: 'flex', gap: '.8rem', flexWrap: 'wrap', alignItems: 'center' }}>
                                         <button className="btn btn-secondary" style={{ fontSize:13 }} onClick={addThanRow}>+ Add Row</button>
+                                        <button className="btn btn-secondary" style={{ fontSize:13 }} type="button" onClick={() => allocateLandedCost(bale)}>
+                                            ⚡ Allocate Landed Cost/m
+                                        </button>
                                         <button className="btn btn-primary" style={{ fontSize:13 }} onClick={() => handleSubmitThans(bale.bale_id)} disabled={submittingThan}>
                                             {submittingThan ? 'Saving...' : `Save ${thanRows.length} Than(s)`}
                                         </button>
@@ -326,6 +391,46 @@ function BaleManagerInner({ user }) {
                     ))
                 }
             </section>
+
+            {/* Printable Roll Barcode Stickers Modal */}
+            {tagModalBale && (
+                <div className="kt-modal-overlay" onClick={() => setTagModalBale(null)}>
+                    <div className="kt-modal" style={{ maxWidth: 820, width: '95%' }} onClick={e => e.stopPropagation()}>
+                        <div className="kt-modal-header">
+                            <h3>Roll Stickers — Bale {tagModalBale.bale.bale_code}</h3>
+                            <div style={{ display: 'flex', gap: 8 }}>
+                                <button type="button" className="btn btn-primary" style={{ fontSize: 12, padding: '4px 12px' }} onClick={() => window.print()}>
+                                    🖨 Print Tags
+                                </button>
+                                <button className="kt-modal-close" onClick={() => setTagModalBale(null)}>✕</button>
+                            </div>
+                        </div>
+                        <div className="kt-modal-body" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 12, padding: '1rem' }}>
+                            {(tagModalBale.thans || []).map(t => (
+                                <div key={t.than_id} style={{ border: '1.5px dashed #94a3b8', borderRadius: 8, padding: 10, background: '#fff', fontSize: 12 }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, marginBottom: 4 }}>
+                                        <span style={{ fontFamily: 'monospace', fontSize: 14 }}>{t.than_code}</span>
+                                        <span>NPR {Number(t.selling_price).toFixed(0)}/m</span>
+                                    </div>
+                                    <RollBarcodeSvg code={t.than_code} />
+                                    <div style={{ marginTop: 6, fontWeight: 600 }}>{t.fabric_type} · {[t.color, t.design].filter(Boolean).join(' / ') || 'Standard'}</div>
+                                    <div style={{ color: '#475569', fontSize: 11, marginTop: 2 }}>
+                                        {[
+                                            t.shade_lot ? `Shade: ${t.shade_lot}` : null,
+                                            t.width_inches ? `W: ${t.width_inches}"` : null,
+                                            t.gsm ? `${t.gsm} GSM` : null,
+                                            `Len: ${Number(t.remaining_stock).toFixed(1)}m`,
+                                        ].filter(Boolean).join(' · ')}
+                                    </div>
+                                    <div style={{ color: '#64748b', fontSize: 11, marginTop: 2 }}>
+                                        Rack: {t.warehouse_location || 'Unassigned'} · Bale {tagModalBale.bale.bale_code}
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     )
 }

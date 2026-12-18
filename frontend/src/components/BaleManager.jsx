@@ -6,7 +6,7 @@ const SPEED_COLORS = { fast: '#22c55e', medium: '#f59e0b', slow: '#ef4444', new:
 const emptyBaleForm = {
     bale_code: '', supplier_id: '', factory_name: '', arrival_date: '',
     purchase_cost: '', transport_cost: '', total_rolls: '',
-    fabric_category: '', purchase_invoice: ''
+    fabric_category: '', purchase_invoice: '', po_id: '', expected_meters: ''
 }
 
 const emptyThanRow = () => ({
@@ -57,6 +57,7 @@ function BaleManagerInner({ user }) {
     const [bales, setBales]                   = useState([])
     const [suppliers, setSuppliers]           = useState([])
     const [products, setProducts]             = useState([])
+    const [openPos, setOpenPos]               = useState([])
     const [baleForm, setBaleForm]             = useState(emptyBaleForm)
     const [baleError, setBaleError]           = useState('')
     const [baleSuccess, setBaleSuccess]       = useState('')
@@ -71,6 +72,9 @@ function BaleManagerInner({ user }) {
     const [loadingThans, setLoadingThans]     = useState(false)
     const [fetchError, setFetchError]         = useState('')
     const [tagModalBale, setTagModalBale]     = useState(null)
+    const [returnModal, setReturnModal]       = useState(null) // bale
+    const [returnForm, setReturnForm]         = useState({ reason: '', debit_note_amount: '' })
+    const [returning, setReturning]           = useState(false)
 
     // authHeader defined first — before any useCallback that needs it
     const authHeader = useCallback(
@@ -93,10 +97,26 @@ function BaleManagerInner({ user }) {
         fetchBales()
         API.get('/suppliers').then(r => setSuppliers(r.data)).catch(() => {})
         API.get('/products').then(r => setProducts(r.data)).catch(() => {})
+        API.get('/suppliers/purchase-orders').then(r => setOpenPos(Array.isArray(r.data) ? r.data.filter(p => p.status === 'ordered' || p.status === 'partial') : [])).catch(() => {})
     }, [fetchBales])
 
     const handleBaleChange = e => {
         const { name, value } = e.target
+        if (name === 'po_id' && value) {
+            const po = openPos.find(p => String(p.po_id) === String(value))
+            if (po) {
+                setBaleForm(prev => ({
+                    ...prev,
+                    po_id: value,
+                    supplier_id: String(po.supplier_id),
+                    fabric_category: po.fabric_category || prev.fabric_category,
+                    total_rolls: String(po.expected_rolls || prev.total_rolls),
+                    expected_meters: po.expected_meters ? String(po.expected_meters) : prev.expected_meters,
+                    purchase_cost: po.expected_cost ? String(po.expected_cost) : prev.purchase_cost,
+                }))
+                return
+            }
+        }
         setBaleForm(prev => ({ ...prev, [name]: value }))
     }
 
@@ -204,6 +224,31 @@ function BaleManagerInner({ user }) {
         }
     }
 
+    const openReturnModal = (bale) => {
+        setReturnForm({ reason: '', debit_note_amount: String(bale.purchase_cost || '') })
+        setReturnModal(bale)
+    }
+
+    const handleReturnSubmit = async (e) => {
+        e.preventDefault()
+        if (!returnModal || !returnForm.reason.trim()) return
+        setReturning(true)
+        try {
+            await API.post(`/bales/${returnModal.bale_id}/return`, returnForm, { headers: authHeader() })
+            setBaleSuccess(`Bale "${returnModal.bale_code}" marked returned (Debit Note: NPR ${Number(returnForm.debit_note_amount || 0).toLocaleString()}).`)
+            setReturnModal(null)
+            fetchBales()
+            if (expandedBale === returnModal.bale_id) {
+                const thanRes = await API.get(`/bales/${returnModal.bale_id}/thans`, { headers: authHeader() })
+                setBaleThans(prev => ({ ...prev, [returnModal.bale_id]: thanRes.data }))
+            }
+        } catch (err) {
+            setBaleError(err?.response?.data?.error || 'Could not process return')
+        } finally {
+            setReturning(false)
+        }
+    }
+
     const speedBadge = (speed) => (
         <span style={{ background: SPEED_COLORS[speed] || '#9ca3af', color: '#fff', borderRadius: 12, padding: '2px 10px', fontSize: 12, fontWeight: 600, textTransform: 'capitalize' }}>
             {speed || 'new'}
@@ -225,7 +270,18 @@ function BaleManagerInner({ user }) {
                 <h3 style={{ marginBottom: '1rem' }}>Register New Bale</h3>
                 <form onSubmit={handleBaleSubmit}>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '1rem', marginBottom: '1rem' }}>
-                        {[['bale_code','Bale Code *','text','e.g. B2026-001'],['arrival_date','Arrival Date *','date',''],['fabric_category','Fabric Category *','text','Cotton, Silk...'],['factory_name','Factory (override)','text','Optional'],['purchase_cost','Purchase Cost (NPR) *','number','0.00'],['transport_cost','Transport Cost (NPR)','number','0.00'],['total_rolls','Total Rolls *','number','12'],['purchase_invoice','Invoice #','text','Optional']].map(([name, label, type, ph]) => (
+                        <label className="form-group">
+                            <span>Link Mill Purchase Order (PO)</span>
+                            <select name="po_id" value={baleForm.po_id} onChange={handleBaleChange} className="input">
+                                <option value="">-- Direct intake (No PO) --</option>
+                                {openPos.map(p => (
+                                    <option key={p.po_id} value={p.po_id}>
+                                        {p.po_number} — {p.supplier_name} ({p.fabric_category})
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                        {[['bale_code','Bale Code *','text','e.g. B2026-001'],['arrival_date','Arrival Date *','date',''],['fabric_category','Fabric Category *','text','Cotton, Silk...'],['factory_name','Factory (override)','text','Optional'],['purchase_cost','Purchase Cost (NPR) *','number','0.00'],['transport_cost','Transport Cost (NPR)','number','0.00'],['total_rolls','Total Rolls *','number','12'],['expected_meters','Expected Meters (Short-supply check)','number','Optional'],['purchase_invoice','Invoice #','text','Optional']].map(([name, label, type, ph]) => (
                             <label key={name} className="form-group">
                                 <span>{label}</span>
                                 <input name={name} type={type} value={baleForm[name]} onChange={handleBaleChange}
@@ -260,15 +316,30 @@ function BaleManagerInner({ user }) {
                                     <span style={{ marginLeft: 8, color: 'var(--color-text-muted)', fontSize: 13 }}>
                                         {bale.fabric_category} &mdash; {bale.factory_name || bale.supplier_name || 'No supplier'}
                                     </span>
+                                    {bale.po_number && (
+                                        <span style={{ marginLeft: 8, fontSize: 11, background: '#e0f2fe', color: '#0369a1', padding: '1px 7px', borderRadius: 6, fontWeight: 600 }}>
+                                            {bale.po_number}
+                                        </span>
+                                    )}
+                                    {Number(bale.short_meters) > 0 && (
+                                        <span style={{ marginLeft: 6, fontSize: 11, background: '#fee2e2', color: '#b91c1c', padding: '1px 7px', borderRadius: 6, fontWeight: 700 }}>
+                                            Short: {Number(bale.short_meters).toFixed(1)}m
+                                        </span>
+                                    )}
                                 </div>
                                 <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', fontSize: 13 }}>
                                     <span>📅 {bale.arrival_date?.slice(0,10)}</span>
                                     <span>📦 {bale.thans_created} thans</span>
                                     <span>🧵 {Number(bale.total_remaining).toFixed(1)} m left</span>
                                     <span>💰 Landed: NPR {Number(bale.total_landed_cost ?? (Number(bale.purchase_cost || 0) + Number(bale.transport_cost || 0))).toLocaleString()}</span>
-                                    <span style={{ padding: '2px 10px', borderRadius: 12, fontSize: 12, fontWeight: 600, background: bale.status==='opened'?'#22c55e22':'#6366f122', color: bale.status==='opened'?'#16a34a':'#4f46e5' }}>{bale.status}</span>
+                                    <span style={{ padding: '2px 10px', borderRadius: 12, fontSize: 12, fontWeight: 600, background: bale.status==='opened'?'#22c55e22':bale.status==='returned'?'#fee2e2':'#6366f122', color: bale.status==='opened'?'#16a34a':bale.status==='returned'?'#b91c1c':'#4f46e5' }}>{bale.status}</span>
                                 </div>
                                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                    {bale.status !== 'returned' && (
+                                        <button className="btn btn-decline" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => openReturnModal(bale)}>
+                                            ↩️ Return
+                                        </button>
+                                    )}
                                     <button className="btn btn-secondary" style={{ fontSize: 13, padding: '4px 14px' }} onClick={() => toggleExpand(bale.bale_id)}>
                                         {expandedBale === bale.bale_id ? 'Collapse ▲' : 'View / Add Thans ▼'}
                                     </button>
@@ -428,6 +499,42 @@ function BaleManagerInner({ user }) {
                                 </div>
                             ))}
                         </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Mill Bale Return / Debit Note Modal */}
+            {returnModal && (
+                <div className="kt-modal-overlay" onClick={() => setReturnModal(null)}>
+                    <div className="kt-modal" style={{ maxWidth: 480, width: '95%' }} onClick={e => e.stopPropagation()}>
+                        <div className="kt-modal-header">
+                            <h3>Mill Return / Debit Note — {returnModal.bale_code}</h3>
+                            <button className="kt-modal-close" onClick={() => setReturnModal(null)}>✕</button>
+                        </div>
+                        <form onSubmit={handleReturnSubmit}>
+                            <div className="kt-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '1rem 1.25rem' }}>
+                                <div style={{ fontSize: 13, color: '#475569' }}>
+                                    Returning remaining stock in this bale to supplier and logging a mill quality issue.
+                                </div>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                    <span>Return Reason *</span>
+                                    <input className="input" value={returnForm.reason} required
+                                        onChange={e => setReturnForm(f => ({ ...f, reason: e.target.value }))}
+                                        placeholder="e.g. Severe dye shade variation / weaving defects" />
+                                </label>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                                    <span>Debit Note Amount (NPR)</span>
+                                    <input type="number" step="0.01" min="0" className="input" value={returnForm.debit_note_amount}
+                                        onChange={e => setReturnForm(f => ({ ...f, debit_note_amount: e.target.value }))} />
+                                </label>
+                            </div>
+                            <div className="kt-modal-footer">
+                                <button type="button" className="btn btn-secondary" onClick={() => setReturnModal(null)}>Cancel</button>
+                                <button type="submit" className="btn btn-decline" disabled={returning}>
+                                    {returning ? 'Processing…' : 'Confirm Mill Return'}
+                                </button>
+                            </div>
+                        </form>
                     </div>
                 </div>
             )}

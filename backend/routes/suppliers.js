@@ -76,6 +76,123 @@ router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
     } finally { if (conn) conn.release(); }
 });
 
+// ── GET /api/suppliers/purchase-orders ────────────────────────────────────────
+router.get('/purchase-orders', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        const rows = await conn.query(
+            `SELECT po.*, s.supplier_name, s.factory_name, s.delay_frequency,
+                    COUNT(DISTINCT b.bale_id) AS bales_received,
+                    COALESCE(SUM(b.short_meters), 0) AS total_short_meters
+             FROM purchase_orders po
+             JOIN suppliers s ON s.supplier_id = po.supplier_id AND s.organization_id = po.organization_id
+             LEFT JOIN bales b ON b.po_id = po.po_id AND b.organization_id = po.organization_id
+             WHERE po.organization_id = ?
+             GROUP BY po.po_id
+             ORDER BY po.created_at DESC, po.po_id DESC
+             LIMIT 100`,
+            [orgId]
+        );
+        res.json(rows);
+    } catch (err) {
+        logger.error({ err }, '[suppliers] GET /purchase-orders');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/suppliers/purchase-orders ───────────────────────────────────────
+router.post('/purchase-orders', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
+    const {
+        supplier_id,
+        fabric_category,
+        expected_rolls = 1,
+        expected_meters = 0,
+        expected_cost = 0,
+        expected_arrival,
+        notes,
+    } = req.body;
+
+    if (!supplier_id || !fabric_category?.trim()) {
+        return res.status(400).json({ error: 'supplier_id and fabric_category are required' });
+    }
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        const [sup] = await conn.query(
+            `SELECT supplier_id FROM suppliers WHERE supplier_id = ? AND organization_id = ? AND ${SOFT_DELETE_FILTER.replace(/s\./g, '')}`,
+            [supplier_id, orgId]
+        );
+        if (!sup) return res.status(404).json({ error: 'Supplier not found' });
+
+        await conn.beginTransaction();
+        const tempNo = `KTPO-TMP-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const ins = await conn.query(
+            `INSERT INTO purchase_orders
+                (organization_id, po_number, supplier_id, fabric_category,
+                 expected_rolls, expected_meters, expected_cost, expected_arrival, status, notes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ordered', ?)`,
+            [
+                orgId,
+                tempNo,
+                Number(supplier_id),
+                fabric_category.trim(),
+                Number(expected_rolls || 1),
+                Number(expected_meters || 0),
+                Number(expected_cost || 0),
+                expected_arrival || null,
+                notes?.trim() || null,
+            ]
+        );
+        const poId = Number(ins.insertId);
+        const poNumber = `KTPO-${new Date().getFullYear()}-${String(poId).padStart(6, '0')}`;
+        await conn.query(
+            `UPDATE purchase_orders SET po_number = ? WHERE po_id = ? AND organization_id = ?`,
+            [poNumber, poId, orgId]
+        );
+        await conn.commit();
+
+        const [created] = await conn.query(
+            `SELECT * FROM purchase_orders WHERE po_id = ? AND organization_id = ?`,
+            [poId, orgId]
+        );
+        res.status(201).json({ success: true, purchase_order: created });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[suppliers] POST /purchase-orders');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── PATCH /api/suppliers/purchase-orders/:poId/status ─────────────────────────
+router.patch('/purchase-orders/:poId/status', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
+    const { status } = req.body;
+    const valid = ['ordered', 'partial', 'received', 'cancelled'];
+    if (!valid.includes(status)) {
+        return res.status(400).json({ error: `status must be one of: ${valid.join(', ')}` });
+    }
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        const result = await conn.query(
+            `UPDATE purchase_orders SET status = ?, updated_at = NOW()
+             WHERE po_id = ? AND organization_id = ?`,
+            [status, req.params.poId, orgId]
+        );
+        if (Number(result.affectedRows) === 0) {
+            return res.status(404).json({ error: 'Purchase order not found' });
+        }
+        res.json({ success: true, po_id: Number(req.params.poId), status });
+    } catch (err) {
+        logger.error({ err }, '[suppliers] PATCH /purchase-orders/:poId/status');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
 router.get('/:id', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
     let conn;
     try {

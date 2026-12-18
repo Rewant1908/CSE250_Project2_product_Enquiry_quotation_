@@ -363,5 +363,83 @@ export const supplierTools = [
       )
       return { bales: rows, count: rows.length }
     }
+  },
+
+  {
+    name: 'list_purchase_orders',
+    description: 'List mill purchase orders (POs) with supplier name, expected rolls/meters, and status.',
+    parameters: {
+      type: 'object',
+      properties: {
+        status: { anyOf: [{ type: 'string', enum: ['ordered', 'partial', 'received', 'cancelled'] }, { type: 'null' }] }
+      },
+      required: []
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const rows = args.status
+        ? await db.query(
+            `SELECT po.po_id, po.po_number, po.fabric_category, po.expected_rolls,
+                    po.expected_meters, po.expected_cost, po.expected_arrival, po.status,
+                    s.supplier_name
+             FROM purchase_orders po
+             JOIN suppliers s ON s.supplier_id = po.supplier_id AND s.organization_id = po.organization_id
+             WHERE po.organization_id = ? AND po.status = ?
+             ORDER BY po.created_at DESC LIMIT 30`,
+            [orgId, args.status]
+          )
+        : await db.query(
+            `SELECT po.po_id, po.po_number, po.fabric_category, po.expected_rolls,
+                    po.expected_meters, po.expected_cost, po.expected_arrival, po.status,
+                    s.supplier_name
+             FROM purchase_orders po
+             JOIN suppliers s ON s.supplier_id = po.supplier_id AND s.organization_id = po.organization_id
+             WHERE po.organization_id = ?
+             ORDER BY po.created_at DESC LIMIT 30`,
+            [orgId]
+          )
+      return { purchase_orders: rows, count: rows.length }
+    }
+  },
+
+  {
+    name: 'create_purchase_order',
+    description: 'Create a new mill purchase order (PO) for a supplier.',
+    parameters: {
+      type: 'object',
+      properties: {
+        supplier_id:      { type: 'number' },
+        fabric_category:  { type: 'string' },
+        expected_rolls:   { anyOf: [{ type: 'number' }, { type: 'null' }] },
+        expected_meters:  { anyOf: [{ type: 'number' }, { type: 'null' }] },
+        expected_cost:    { anyOf: [{ type: 'number' }, { type: 'null' }] },
+        expected_arrival: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'YYYY-MM-DD' },
+        notes:            { anyOf: [{ type: 'string' }, { type: 'null' }] }
+      },
+      required: ['supplier_id', 'fabric_category']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const [sup] = await db.query(
+        `SELECT supplier_id, supplier_name FROM suppliers WHERE supplier_id = ? AND organization_id = ? AND IFNULL(is_deleted,0)=0`,
+        [args.supplier_id, orgId]
+      )
+      if (!sup) return { error: `Supplier #${args.supplier_id} not found.` }
+      const tempNo = `KTPO-TMP-${Date.now()}-${Math.floor(Math.random() * 1000)}`
+      const ins = await db.query(
+        `INSERT INTO purchase_orders
+            (organization_id, po_number, supplier_id, fabric_category, expected_rolls, expected_meters, expected_cost, expected_arrival, status, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ordered', ?)`,
+        [
+          orgId, tempNo, args.supplier_id, args.fabric_category.trim(),
+          args.expected_rolls || 1, args.expected_meters || 0, args.expected_cost || 0,
+          args.expected_arrival || null, args.notes || null
+        ]
+      )
+      const poId = Number(ins.insertId)
+      const poNumber = `KTPO-${new Date().getFullYear()}-${String(poId).padStart(6, '0')}`
+      await db.query(`UPDATE purchase_orders SET po_number = ? WHERE po_id = ? AND organization_id = ?`, [poNumber, poId, orgId])
+      return { success: true, po_id: poId, po_number: poNumber, supplier_name: sup.supplier_name }
+    }
   }
 ]

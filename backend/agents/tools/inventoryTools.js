@@ -243,5 +243,38 @@ export const inventoryTools = [
       )
       return { success: true, than_id: args.than_id, than_code: than.than_code, from_location: fromLoc, to_location: toLoc }
     }
+  },
+
+  {
+    name: 'apply_clearance_markdown',
+    description: 'Apply a liquidation discount percentage to dead/slow-moving thans and flag them for clearance.',
+    parameters: {
+      type: 'object',
+      properties: {
+        than_ids:     { type: 'array', items: { type: 'number' }, description: 'Array of than IDs to mark down.' },
+        discount_pct: { type: 'number', description: 'Discount percentage (e.g. 15 for 15% off).' }
+      },
+      required: ['than_ids', 'discount_pct']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      let updated = 0
+      for (const thanId of (args.than_ids || [])) {
+        const [than] = await db.query(
+          `SELECT than_id, selling_price, original_selling_price FROM thans WHERE than_id = ? AND organization_id = ?`,
+          [thanId, orgId]
+        )
+        if (!than) continue
+        const orig = Number(than.original_selling_price ?? than.selling_price)
+        const nextPrice = Math.max(0.01, Math.round(orig * (1 - Number(args.discount_pct) / 100) * 100) / 100)
+        await db.query(
+          `UPDATE thans SET original_selling_price = ?, selling_price = ?, is_clearance = 1, updated_at = NOW()
+           WHERE than_id = ? AND organization_id = ?`,
+          [orig, nextPrice, thanId, orgId]
+        )
+        updated++
+      }
+      return { success: true, updated, discount_pct: args.discount_pct }
+    }
   }
 ]

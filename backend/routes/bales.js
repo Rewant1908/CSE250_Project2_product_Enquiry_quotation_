@@ -17,7 +17,8 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard'), as
     const {
         bale_code, supplier_id, factory_name, arrival_date,
         purchase_cost, transport_cost, total_rolls,
-        fabric_category, purchase_invoice
+        fabric_category, purchase_invoice,
+        po_id, expected_meters, partial_delivery = false
     } = req.body;
 
     if (!bale_code || !arrival_date || !purchase_cost || !total_rolls || !fabric_category)
@@ -34,17 +35,44 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard'), as
         const [existing] = await conn.query('SELECT bale_id FROM bales WHERE bale_code = ? AND organization_id = ?', [bale_code.trim(), orgId]);
         if (existing) return res.status(409).json({ error: 'Bale code already exists' });
 
+        let resolvedSupplierId = supplier_id || null;
+        let resolvedExpectedMeters = expected_meters !== undefined && expected_meters !== '' && expected_meters !== null
+            ? Number(expected_meters) : null;
+
+        if (po_id) {
+            const [po] = await conn.query(
+                `SELECT po_id, supplier_id, expected_meters FROM purchase_orders
+                 WHERE po_id = ? AND organization_id = ?`,
+                [po_id, orgId]
+            );
+            if (!po) return res.status(404).json({ error: 'Purchase order not found' });
+            if (!resolvedSupplierId) resolvedSupplierId = po.supplier_id;
+            if (resolvedExpectedMeters === null && Number(po.expected_meters) > 0) {
+                resolvedExpectedMeters = Number(po.expected_meters);
+            }
+        }
+
         const result = await conn.query(
             `INSERT INTO bales
                 (organization_id, bale_code, supplier_id, factory_name, arrival_date, purchase_cost,
-                 transport_cost, total_rolls, fabric_category, purchase_invoice, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received')`,
+                 transport_cost, total_rolls, fabric_category, purchase_invoice, po_id, expected_meters, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received')`,
             [
-                orgId, bale_code.trim(), supplier_id || null, factory_name?.trim() || null,
+                orgId, bale_code.trim(), resolvedSupplierId, factory_name?.trim() || null,
                 arrival_date, Number(purchase_cost), Number(transport_cost || 0),
-                Number(total_rolls), fabric_category.trim(), purchase_invoice?.trim() || null
+                Number(total_rolls), fabric_category.trim(), purchase_invoice?.trim() || null,
+                po_id ? Number(po_id) : null, resolvedExpectedMeters
             ]
         );
+
+        if (po_id) {
+            await conn.query(
+                `UPDATE purchase_orders SET status = ?, updated_at = NOW()
+                 WHERE po_id = ? AND organization_id = ?`,
+                [partial_delivery ? 'partial' : 'received', Number(po_id), orgId]
+            );
+        }
+
         res.status(201).json({ success: true, bale_id: Number(result.insertId) });
     } catch (err) { res.status(500).json({ error: err.message }); }
     finally { if (conn) conn.release(); }
@@ -60,7 +88,8 @@ router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
             `SELECT b.bale_id, b.bale_code, b.arrival_date, b.fabric_category,
                     b.purchase_cost, b.transport_cost,
                     ROUND(b.purchase_cost + b.transport_cost, 2) AS total_landed_cost,
-                    b.total_rolls, b.status,
+                    b.total_rolls, b.status, b.po_id, po.po_number,
+                    b.expected_meters, b.short_meters, b.return_reason, b.debit_note_amount,
                     b.purchase_invoice,
                     s.supplier_name,
                     COALESCE(b.factory_name, s.factory_name) AS factory_name,
@@ -68,12 +97,15 @@ router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
                     COALESCE(SUM(t.meter_length), 0) AS total_meters,
                     COALESCE(SUM(t.remaining_stock), 0) AS total_remaining
              FROM bales b
+             LEFT JOIN purchase_orders po ON b.po_id = po.po_id AND po.organization_id = b.organization_id
              LEFT JOIN suppliers s ON b.supplier_id = s.supplier_id AND s.organization_id = b.organization_id
              LEFT JOIN thans t ON t.bale_id = b.bale_id AND t.organization_id = b.organization_id
              WHERE b.organization_id = ?
              GROUP BY
                 b.bale_id, b.bale_code, b.arrival_date, b.fabric_category,
                 b.purchase_cost, b.transport_cost, b.total_rolls, b.status,
+                b.po_id, po.po_number, b.expected_meters, b.short_meters,
+                b.return_reason, b.debit_note_amount,
                 b.purchase_invoice, s.supplier_name, b.factory_name
              ORDER BY b.arrival_date DESC, b.bale_id DESC`,
             [orgId]
@@ -136,7 +168,10 @@ router.post('/:id/thans', checkPermission('MANAGE_PRODUCTS'), invalidate('dashbo
     try {
         const orgId = currentOrgId(req);
         conn = await pool.getConnection();
-        const [bale] = await conn.query('SELECT bale_id, status FROM bales WHERE bale_id = ? AND organization_id = ?', [baleId, orgId]);
+        const [bale] = await conn.query(
+            'SELECT bale_id, status, expected_meters FROM bales WHERE bale_id = ? AND organization_id = ?',
+            [baleId, orgId]
+        );
         if (!bale) return res.status(404).json({ error: 'Bale not found' });
 
         await conn.beginTransaction();
@@ -188,11 +223,25 @@ router.post('/:id/thans', checkPermission('MANAGE_PRODUCTS'), invalidate('dashbo
             `UPDATE bales SET status = 'opened' WHERE bale_id = ? AND organization_id = ? AND status = 'received'`,
             [baleId, orgId]
         );
+
+        let shortMeters = null;
+        if (bale.expected_meters !== null && Number(bale.expected_meters) > 0) {
+            const [agg] = await conn.query(
+                `SELECT COALESCE(SUM(meter_length), 0) AS total_m FROM thans WHERE bale_id = ? AND organization_id = ?`,
+                [baleId, orgId]
+            );
+            shortMeters = Math.max(0, Math.round((Number(bale.expected_meters) - Number(agg?.total_m || 0)) * 100) / 100);
+            await conn.query(
+                `UPDATE bales SET short_meters = ? WHERE bale_id = ? AND organization_id = ?`,
+                [shortMeters, baleId, orgId]
+            );
+        }
+
         await conn.commit();
         flush(`t:${orgId}:thans:*`).catch(() => {});
         flush('thans:*').catch(() => {});
 
-        res.status(201).json({ success: true, inserted: insertedIds.length, than_ids: insertedIds });
+        res.status(201).json({ success: true, inserted: insertedIds.length, than_ids: insertedIds, short_meters: shortMeters });
     } catch (err) {
         if (conn) await conn.rollback();
         res.status(500).json({ error: err.message });
@@ -225,6 +274,86 @@ router.get('/:id/thans', checkPermission('VIEW_OPERATIONS'), async (req, res) =>
         res.json(rows);
     } catch (err) { res.status(500).json({ error: err.message }); }
     finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/bales/:id/return — Mill Bale Return / Debit Note ────────────────
+router.post('/:id/return', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard'), async (req, res) => {
+    const baleId = Number(req.params.id);
+    const { reason, debit_note_amount } = req.body;
+    if (!reason?.trim()) return res.status(400).json({ error: 'Return reason is required' });
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        const [bale] = await conn.query(
+            `SELECT bale_id, bale_code, supplier_id, purchase_cost, status
+             FROM bales WHERE bale_id = ? AND organization_id = ? FOR UPDATE`,
+            [baleId, orgId]
+        );
+        if (!bale) { await conn.rollback(); return res.status(404).json({ error: 'Bale not found' }); }
+        if (bale.status === 'returned') {
+            await conn.rollback();
+            return res.status(400).json({ error: 'Bale is already marked returned' });
+        }
+
+        const debitAmt = debit_note_amount !== undefined && debit_note_amount !== '' && debit_note_amount !== null
+            ? Number(debit_note_amount)
+            : Number(bale.purchase_cost || 0);
+
+        await conn.query(
+            `UPDATE bales
+             SET status = 'returned', return_reason = ?, debit_note_amount = ?
+             WHERE bale_id = ? AND organization_id = ?`,
+            [reason.trim(), debitAmt, baleId, orgId]
+        );
+
+        const openThans = await conn.query(
+            `SELECT than_id, remaining_stock, warehouse_location
+             FROM thans WHERE bale_id = ? AND organization_id = ? AND remaining_stock > 0`,
+            [baleId, orgId]
+        );
+
+        for (const t of openThans) {
+            await conn.query(
+                `UPDATE thans SET remaining_stock = 0, status = 'returned', updated_at = NOW()
+                 WHERE than_id = ? AND organization_id = ?`,
+                [t.than_id, orgId]
+            );
+            await conn.query(
+                `INSERT INTO inventory_movements
+                    (organization_id, than_id, movement_type, quantity, from_location, to_location,
+                     reference_type, reference_id, notes, movement_date)
+                 VALUES (?, ?, 'return', ?, ?, NULL, 'bale_return', ?, ?, current_timestamp())`,
+                [orgId, t.than_id, Number(t.remaining_stock), t.warehouse_location || null, baleId, `Mill return: ${reason.trim()}`]
+            );
+        }
+
+        if (bale.supplier_id) {
+            await conn.query(
+                `UPDATE suppliers
+                 SET return_issues = TRIM(BOTH '; ' FROM CONCAT(COALESCE(return_issues, ''), '; ', ?))
+                 WHERE supplier_id = ? AND organization_id = ?`,
+                [`Bale ${bale.bale_code}: ${reason.trim()}`, bale.supplier_id, orgId]
+            );
+        }
+
+        await conn.commit();
+        flush(`t:${orgId}:thans:*`).catch(() => {});
+        flush('thans:*').catch(() => {});
+        res.json({
+            success: true,
+            bale_id: baleId,
+            status: 'returned',
+            debit_note_amount: debitAmt,
+            returned_thans: openThans.length,
+        });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
 });
 
 export default router;

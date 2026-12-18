@@ -269,6 +269,65 @@ router.post('/thans/:id/adjust', checkPermission('MANAGE_PRODUCTS'), async (req,
     } finally { if (conn) conn.release(); }
 });
 
+// ── POST /api/operations/thans/clearance — Dead-Stock Markdown Liquidation ────
+router.post('/thans/clearance', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
+    const { than_ids, discount_pct, new_price } = req.body;
+    const ids = Array.isArray(than_ids) ? than_ids.map(Number).filter(n => n > 0) : [];
+    if (ids.length === 0) return res.status(400).json({ error: 'than_ids array is required' });
+    if (discount_pct === undefined && new_price === undefined) {
+        return res.status(400).json({ error: 'Provide discount_pct or new_price' });
+    }
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        let updated = 0;
+        for (const thanId of ids) {
+            const [than] = await conn.query(
+                `SELECT than_id, selling_price, original_selling_price
+                 FROM thans WHERE than_id = ? AND organization_id = ? FOR UPDATE`,
+                [thanId, orgId]
+            );
+            if (!than) continue;
+
+            const orig = Number(than.original_selling_price ?? than.selling_price);
+            const nextPrice = new_price !== undefined && new_price !== '' && new_price !== null
+                ? Math.max(0.01, Math.round(Number(new_price) * 100) / 100)
+                : Math.max(0.01, Math.round(orig * (1 - Number(discount_pct) / 100) * 100) / 100);
+
+            await conn.query(
+                `UPDATE thans
+                 SET original_selling_price = ?,
+                     selling_price          = ?,
+                     is_clearance           = 1,
+                     updated_at             = NOW()
+                 WHERE than_id = ? AND organization_id = ?`,
+                [orig, nextPrice, thanId, orgId]
+            );
+            updated++;
+        }
+
+        if (updated === 0) {
+            await conn.rollback();
+            return res.status(404).json({ error: 'No matching thans found' });
+        }
+
+        await conn.commit();
+        flush(`t:${orgId}:thans:*`).catch(() => {});
+        flush('thans:*').catch(() => {});
+        flush(`t:${orgId}:dashboard`).catch(() => {});
+        flush('dashboard').catch(() => {});
+        res.json({ success: true, updated });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[thans] POST /thans/clearance');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
 // ── GET /api/operations/dashboard ───────────────────────────────────────────────────────────
 router.get('/dashboard',
     checkPermission('VIEW_OPERATIONS'),
@@ -324,7 +383,8 @@ router.get('/dashboard',
             const deadStock = await conn.query(
                 `SELECT
                     t.than_id, t.than_code, t.fabric_type, t.color, t.design,
-                    t.remaining_stock, t.cost_per_meter, t.selling_price, t.image_url,
+                    t.remaining_stock, t.cost_per_meter, t.selling_price,
+                    t.original_selling_price, t.is_clearance, t.image_url,
                     ROUND(t.remaining_stock * t.cost_per_meter, 2) AS cost_value,
                     t.warehouse_location, t.movement_speed,
                     DATEDIFF(CURDATE(), DATE(COALESCE(MAX(im.movement_date), t.created_at))) AS days_without_movement
@@ -334,11 +394,12 @@ router.get('/dashboard',
                  GROUP BY
                     t.than_id, t.than_code, t.fabric_type, t.color, t.design,
                     t.remaining_stock, t.cost_per_meter, t.selling_price,
+                    t.original_selling_price, t.is_clearance,
                     t.image_url, t.warehouse_location, t.movement_speed, t.created_at
                  ORDER BY
                     CASE t.movement_speed WHEN 'dead' THEN 0 WHEN 'slow' THEN 1 WHEN 'new' THEN 2 ELSE 3 END,
                     days_without_movement DESC, t.remaining_stock DESC
-                 LIMIT 15`,
+                 LIMIT 25`,
                 [orgId]
             );
 

@@ -7,6 +7,7 @@
 // NULL SAFETY: All optional params use anyOf:[type, null].
 
 import { getOrgId } from '../../tenantContext.js'
+import { recordPaymentOnInvoice } from '../../services/orderToCashService.js'
 
 export const transactionTools = [
   {
@@ -174,6 +175,98 @@ export const transactionTools = [
         [orgId, days]
       )
       return { margin_analysis: rows, period_days: days }
+    }
+  },
+
+  {
+    name: 'list_invoices',
+    description: 'List tax invoices with status, due date, amount paid, and balance due. Filter optionally by status (unpaid, partial, paid, overdue).',
+    parameters: {
+      type: 'object',
+      properties: {
+        status: {
+          anyOf: [{ type: 'string', enum: ['unpaid', 'partial', 'paid', 'overdue'] }, { type: 'null' }]
+        }
+      },
+      required: []
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const rows = args.status === 'overdue'
+        ? await db.query(
+            `SELECT inv.invoice_id, inv.invoice_number, inv.invoice_date, inv.due_date,
+                    inv.total_amount, inv.amount_paid,
+                    GREATEST(inv.total_amount - inv.amount_paid, 0) AS balance_due,
+                    COALESCE(r.shop_name, c.customer_name, 'Walk-in') AS party_name
+             FROM invoices inv
+             LEFT JOIN retailers r ON r.retailer_id = inv.retailer_id AND r.organization_id = inv.organization_id
+             LEFT JOIN customers c ON c.customer_id = inv.customer_id AND c.organization_id = inv.organization_id
+             WHERE inv.organization_id = ? AND inv.status <> 'paid' AND inv.due_date < CURDATE()
+             ORDER BY inv.due_date ASC LIMIT 30`,
+            [orgId]
+          )
+        : args.status
+          ? await db.query(
+              `SELECT inv.invoice_id, inv.invoice_number, inv.invoice_date, inv.due_date,
+                      inv.total_amount, inv.amount_paid, inv.status,
+                      GREATEST(inv.total_amount - inv.amount_paid, 0) AS balance_due,
+                      COALESCE(r.shop_name, c.customer_name, 'Walk-in') AS party_name
+               FROM invoices inv
+               LEFT JOIN retailers r ON r.retailer_id = inv.retailer_id AND r.organization_id = inv.organization_id
+               LEFT JOIN customers c ON c.customer_id = inv.customer_id AND c.organization_id = inv.organization_id
+               WHERE inv.organization_id = ? AND inv.status = ?
+               ORDER BY inv.invoice_date DESC LIMIT 30`,
+              [orgId, args.status]
+            )
+          : await db.query(
+              `SELECT inv.invoice_id, inv.invoice_number, inv.invoice_date, inv.due_date,
+                      inv.total_amount, inv.amount_paid, inv.status,
+                      GREATEST(inv.total_amount - inv.amount_paid, 0) AS balance_due,
+                      COALESCE(r.shop_name, c.customer_name, 'Walk-in') AS party_name
+               FROM invoices inv
+               LEFT JOIN retailers r ON r.retailer_id = inv.retailer_id AND r.organization_id = inv.organization_id
+               LEFT JOIN customers c ON c.customer_id = inv.customer_id AND c.organization_id = inv.organization_id
+               WHERE inv.organization_id = ?
+               ORDER BY inv.invoice_date DESC LIMIT 30`,
+              [orgId]
+            )
+      return { invoices: rows, count: rows.length }
+    }
+  },
+
+  {
+    name: 'collect_invoice_payment',
+    description: 'Record a partial or full payment against an invoice_id and reduce the retailer outstanding balance.',
+    parameters: {
+      type: 'object',
+      properties: {
+        invoice_id:       { type: 'number', description: 'Invoice ID to settle.' },
+        amount_paid:      { type: 'number', description: 'Amount collected.' },
+        mode:             { anyOf: [{ type: 'string', enum: ['cash', 'bank', 'upi', 'cheque', 'mixed'] }, { type: 'null' }] },
+        reference_number: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        notes:            { anyOf: [{ type: 'string' }, { type: 'null' }] }
+      },
+      required: ['invoice_id', 'amount_paid']
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const conn = await db.getConnection()
+      try {
+        await conn.beginTransaction()
+        const res = await recordPaymentOnInvoice(conn, orgId, args.invoice_id, {
+          amount_paid: args.amount_paid,
+          mode: args.mode || 'cash',
+          reference_number: args.reference_number,
+          notes: args.notes
+        })
+        await conn.commit()
+        return { success: true, ...res }
+      } catch (err) {
+        await conn.rollback()
+        return { error: err.message }
+      } finally {
+        conn.release()
+      }
     }
   }
 ]

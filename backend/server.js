@@ -36,6 +36,8 @@ import quotationsRouter from './routes/quotations.js';
 import whatsappRouter   from './routes/whatsapp.js';
 import dealersRouter    from './routes/dealers.js';
 import agentChatRouter  from './routes/agentChat.js';
+import ordersRouter     from './routes/orders.js';
+import invoicesRouter   from './routes/invoices.js';
 import { tenantMiddleware } from './middleware/tenantMiddleware.js';
 
 // ── App ───────────────────────────────────────────────────────────────────
@@ -107,6 +109,8 @@ app.use('/api/whatsapp',               whatsappRouter);
 app.use('/webhooks/whatsapp',          whatsappRouter);
 app.use('/api/dealers',                dealersRouter);
 app.use('/api/agents/user-chat',       agentChatRouter);
+app.use('/api/orders',                 ordersRouter);
+app.use('/api/invoices',               invoicesRouter);
 
 // ── Health & Readiness ──────────────────────────────────────────────────────
 app.get('/health', (_req, res) => res.json({

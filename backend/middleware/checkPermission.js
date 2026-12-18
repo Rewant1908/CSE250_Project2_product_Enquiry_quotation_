@@ -47,6 +47,11 @@ const PERMISSION_ROLES = {
     RECORD_SALE:              ['owner', 'admin'],
     VIEW_SALES:               ['owner', 'admin'],
 
+    // Orders, Dispatches, Invoices & Payments (Admin ERP)
+    MANAGE_ORDERS:            ['owner', 'admin'],
+    MANAGE_INVOICES:          ['owner', 'admin'],
+    RECORD_PAYMENT:           ['owner', 'admin'],
+
     // AI agents
     USE_AGENTS:               ['owner', 'admin'],
     USE_DEALER_AGENT:         ['owner', 'admin', 'dealer', 'user', 'staff'],

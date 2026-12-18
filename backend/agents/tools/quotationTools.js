@@ -2,6 +2,7 @@
 // NULL SAFETY: All optional params use anyOf:[type, null].
 
 import { getOrgId } from '../../tenantContext.js'
+import { ensureOrderForQuotation } from '../../services/orderToCashService.js'
 
 export const quotationTools = [
   {
@@ -180,13 +181,16 @@ export const quotationTools = [
         'UPDATE quotations SET status = "accepted", updated_at = NOW() WHERE quotation_id = ? AND organization_id = ?',
         [args.quotation_id, orgId]
       )
+      const { order } = await ensureOrderForQuotation(db, orgId, args.quotation_id, { notes: args.notes })
       return {
         success: true,
         quotation_id: args.quotation_id,
         quotation_number: existing.quotation_number,
         old_status: existing.status,
         new_status: 'accepted',
-        message: `Quotation #${args.quotation_id} (${existing.quotation_number}) accepted successfully.`
+        order_id: order?.order_id,
+        order_number: order?.order_number,
+        message: `Quotation #${args.quotation_id} (${existing.quotation_number}) accepted and Order ${order?.order_number} confirmed.`
       }
     }
   },
@@ -309,6 +313,58 @@ export const quotationTools = [
         status: 'draft',
         message: `Quotation ${quotationNumber} (ID #${quotationId}) created for ${args.customer_name} totaling ₹${totalAmount}.`
       }
+    }
+  },
+
+  {
+    name: 'list_orders',
+    description: 'List confirmed/packed/dispatched/delivered textile orders with dispatch & invoice status.',
+    parameters: {
+      type: 'object',
+      properties: {
+        status: {
+          anyOf: [
+            { type: 'string', enum: ['confirmed', 'processing', 'packed', 'dispatched', 'delivered', 'cancelled'] },
+            { type: 'null' }
+          ]
+        }
+      },
+      required: []
+    },
+    execute: async (args, db) => {
+      const orgId = getOrgId(1)
+      const rows = args.status
+        ? await db.query(
+            `SELECT o.order_id, o.order_number, o.status, q.quotation_number,
+                    COALESCE(c.customer_name, r.shop_name) AS customer_name,
+                    d.transporter_name, d.lr_number, d.delivery_status,
+                    inv.invoice_number, inv.status AS invoice_status
+             FROM orders o
+             LEFT JOIN quotations q ON q.quotation_id = o.quotation_id AND q.organization_id = o.organization_id
+             LEFT JOIN customers c  ON c.customer_id = o.customer_id   AND c.organization_id = o.organization_id
+             LEFT JOIN retailers r  ON r.retailer_id = o.retailer_id   AND r.organization_id = o.organization_id
+             LEFT JOIN dispatches d ON d.order_id = o.order_id         AND d.organization_id = o.organization_id
+             LEFT JOIN invoices inv ON inv.order_id = o.order_id       AND inv.organization_id = o.organization_id
+             WHERE o.organization_id = ? AND o.status = ?
+             ORDER BY o.created_at DESC LIMIT 30`,
+            [orgId, args.status]
+          )
+        : await db.query(
+            `SELECT o.order_id, o.order_number, o.status, q.quotation_number,
+                    COALESCE(c.customer_name, r.shop_name) AS customer_name,
+                    d.transporter_name, d.lr_number, d.delivery_status,
+                    inv.invoice_number, inv.status AS invoice_status
+             FROM orders o
+             LEFT JOIN quotations q ON q.quotation_id = o.quotation_id AND q.organization_id = o.organization_id
+             LEFT JOIN customers c  ON c.customer_id = o.customer_id   AND c.organization_id = o.organization_id
+             LEFT JOIN retailers r  ON r.retailer_id = o.retailer_id   AND r.organization_id = o.organization_id
+             LEFT JOIN dispatches d ON d.order_id = o.order_id         AND d.organization_id = o.organization_id
+             LEFT JOIN invoices inv ON inv.order_id = o.order_id       AND inv.organization_id = o.organization_id
+             WHERE o.organization_id = ?
+             ORDER BY o.created_at DESC LIMIT 30`,
+            [orgId]
+          )
+      return { orders: rows, count: rows.length }
     }
   }
 ]

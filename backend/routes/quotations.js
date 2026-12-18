@@ -28,6 +28,7 @@ import logger from '../logger.js';
 import { sendQuotationNotification } from '../services/whatsappService.js';
 import { enqueue, QUEUES, JOBS } from '../queue/index.js';
 import { getOrgId } from '../tenantContext.js';
+import { ensureOrderForQuotation } from '../services/orderToCashService.js';
 
 const router = Router();
 
@@ -157,17 +158,30 @@ router.get('/', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
             ? await conn.query(`
                 SELECT q.quotation_id, ${QN_EXPR},
                        q.user_id, c.customer_name, c.contact_phone,
-                       q.total_amount, q.status, q.decline_reason, q.created_at
+                       q.total_amount, q.status, q.decline_reason, q.created_at,
+                       o.order_id, o.order_number, o.status AS order_status, o.expected_dispatch,
+                       d.dispatch_id, d.delivery_status, d.transporter_name, d.lr_number, d.vehicle_number, d.tracking_number,
+                       inv.invoice_id, inv.invoice_number, inv.status AS invoice_status,
+                       inv.total_amount AS invoice_total, inv.amount_paid AS invoice_paid
                 FROM quotations q
-                LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
+                LEFT JOIN customers c  ON c.customer_id  = q.customer_id  AND c.organization_id = q.organization_id
+                LEFT JOIN orders o     ON o.quotation_id = q.quotation_id AND o.organization_id = q.organization_id
+                LEFT JOIN dispatches d ON d.order_id     = o.order_id     AND d.organization_id = q.organization_id
+                LEFT JOIN invoices inv ON inv.order_id   = o.order_id     AND inv.organization_id = q.organization_id
                 WHERE q.organization_id = ?
                 ORDER BY q.created_at DESC`, [orgId])
             : await conn.query(`
                 SELECT q.quotation_id, ${QN_EXPR},
                        q.user_id, c.customer_name, c.contact_phone,
-                       q.total_amount, q.status, q.decline_reason, q.created_at
+                       q.total_amount, q.status, q.decline_reason, q.created_at,
+                       o.order_id, o.order_number, o.status AS order_status,
+                       d.delivery_status,
+                       inv.invoice_id, inv.invoice_number, inv.status AS invoice_status
                 FROM quotations q
-                LEFT JOIN customers c ON c.customer_id = q.customer_id AND c.organization_id = q.organization_id
+                LEFT JOIN customers c  ON c.customer_id  = q.customer_id  AND c.organization_id = q.organization_id
+                LEFT JOIN orders o     ON o.quotation_id = q.quotation_id AND o.organization_id = q.organization_id
+                LEFT JOIN dispatches d ON d.order_id     = o.order_id     AND d.organization_id = q.organization_id
+                LEFT JOIN invoices inv ON inv.order_id   = o.order_id     AND inv.organization_id = q.organization_id
                 WHERE q.organization_id = ? AND q.user_id = ?
                 ORDER BY q.created_at DESC`, [orgId, req.user.user_id]);
 
@@ -339,6 +353,12 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
             return res.status(404).json({ error: 'Quotation not found or access denied' });
         }
 
+        let createdOrder = null;
+        if (status === 'accepted') {
+            const { order } = await ensureOrderForQuotation(conn, orgId, Number(req.params.id));
+            createdOrder = order;
+        }
+
         if (status === 'sent' || status === 'accepted') {
             const [row] = await conn.query(
                 `SELECT q.user_id, c.contact_phone
@@ -382,7 +402,7 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
             }
         }
 
-        res.json({ success: true, status });
+        res.json({ success: true, status, order: createdOrder });
     } catch (err) {
         logger.error({ err }, '[quotations] PATCH /:id/status');
         res.status(500).json({ success: false, error: err.message });

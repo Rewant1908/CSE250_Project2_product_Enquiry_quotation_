@@ -11,6 +11,11 @@ import { checkPermission } from '../middleware/checkPermission.js';
 import { del } from '../cache.js';
 import logger from '../logger.js';
 import { getOrgId } from '../tenantContext.js';
+import {
+    checkRetailerCredit,
+    createInvoiceForSource,
+    getOrgBillingConfig,
+} from '../services/orderToCashService.js';
 
 const router = express.Router();
 
@@ -88,14 +93,17 @@ router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
             `SELECT tx.transaction_id, tx.than_id, tx.retailer_id, tx.product_id,
                     tx.transaction_date AS sale_date,
                     tx.quantity, tx.price, tx.discount, tx.margin,
-                    tx.payment_status, tx.notes,
+                    tx.payment_method, tx.payment_status, tx.notes,
                     t.than_code, t.fabric_type, t.color, t.design,
                     p.product_name, p.category,
-                    r.shop_name, r.market_location
+                    r.shop_name, r.market_location,
+                    inv.invoice_id, inv.invoice_number, inv.status AS invoice_status,
+                    inv.total_amount AS invoice_total, inv.amount_paid AS invoice_paid
              FROM transactions tx
-             LEFT JOIN thans    t ON tx.than_id     = t.than_id AND t.organization_id = tx.organization_id
-             LEFT JOIN products p ON tx.product_id  = p.product_id AND p.organization_id = tx.organization_id
-             LEFT JOIN retailers r ON tx.retailer_id = r.retailer_id AND r.organization_id = tx.organization_id
+             LEFT JOIN thans    t   ON tx.than_id        = t.than_id        AND t.organization_id   = tx.organization_id
+             LEFT JOIN products p   ON tx.product_id     = p.product_id     AND p.organization_id   = tx.organization_id
+             LEFT JOIN retailers r  ON tx.retailer_id    = r.retailer_id    AND r.organization_id   = tx.organization_id
+             LEFT JOIN invoices inv ON inv.transaction_id = tx.transaction_id AND inv.organization_id = tx.organization_id
              WHERE tx.organization_id = ?
              ORDER BY tx.transaction_date DESC, tx.transaction_id DESC
              LIMIT 200`,
@@ -106,9 +114,17 @@ router.get('/', checkPermission('VIEW_OPERATIONS'), async (req, res) => {
     finally { if (conn) conn.release(); }
 });
 
-// POST /api/transactions — record a sale
+// POST /api/transactions — record a sale (with credit limit check + optional tax invoice)
 router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
-    const { than_id, retailer_id, quantity, price, discount, payment_status, notes, sale_date } = req.body;
+    const {
+        than_id, retailer_id, quantity, price, discount,
+        payment_status, payment_method, notes, sale_date,
+        generate_invoice = true,
+        tax_rate,
+        initial_paid,
+        reference_number,
+        allow_credit_override = false,
+    } = req.body;
 
     if (!than_id || !quantity || !price)
         return res.status(400).json({ error: 'than_id, quantity and price are required' });
@@ -139,25 +155,56 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
         }
 
         const disc    = Number(discount || 0);
+        const subtotal = Math.max(0, Number(price) * Number(quantity) - disc);
         const margin  = (Number(price) - Number(than.cost_per_meter)) * Number(quantity) - disc;
         const pStatus = payment_status || 'paid';
+        const validMethods = ['cash', 'bank', 'upi', 'credit', 'mixed'];
+        const pMethod = validMethods.includes(payment_method)
+            ? payment_method
+            : (pStatus === 'paid' ? 'cash' : 'credit');
         const txDate  = sale_date || new Date().toISOString().slice(0, 10);
+
+        const orgConfig = await getOrgBillingConfig(conn, orgId);
+        const effectiveTaxRate = generate_invoice
+            ? (tax_rate !== undefined && tax_rate !== null && tax_rate !== '' ? Number(tax_rate) : Number(orgConfig.tax_rate ?? 18))
+            : 0;
+        const totalWithTax = Math.round((subtotal * (1 + effectiveTaxRate / 100)) * 100) / 100;
+        const paidNow = pStatus === 'paid'
+            ? totalWithTax
+            : (pStatus === 'partial' ? Math.min(Math.max(Number(initial_paid || 0), 0), totalWithTax) : 0);
+        const unpaidExposure = Math.max(0, Math.round((totalWithTax - paidNow) * 100) / 100);
+
+        // Enforce retailer credit limit on credit/partial sales unless overridden
+        if (retailer_id && unpaidExposure > 0) {
+            const creditInfo = await checkRetailerCredit(conn, orgId, Number(retailer_id), unpaidExposure);
+            if (creditInfo.exceedsLimit && !allow_credit_override) {
+                await conn.rollback();
+                return res.status(409).json({
+                    error: `Credit limit exceeded for ${creditInfo.retailer?.shop_name || 'retailer'} (Limit: ${creditInfo.creditLimit}, Projected: ${creditInfo.projectedOutstanding})`,
+                    code: 'CREDIT_LIMIT_EXCEEDED',
+                    creditLimit: creditInfo.creditLimit,
+                    currentOutstanding: creditInfo.currentOutstanding,
+                    projectedOutstanding: creditInfo.projectedOutstanding,
+                });
+            }
+        }
 
         // Phase 5 fix #4: product_id column is now included in INSERT
         const result = await conn.query(
             `INSERT INTO transactions
                 (organization_id, than_id, product_id, retailer_id, transaction_date,
-                 quantity, price, discount, margin, payment_status, notes)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 quantity, price, discount, margin, payment_method, payment_status, notes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
                 orgId,
                 than_id,
-                than.product_id || null,    // ← was missing; caused NULL product_id on all sales
+                than.product_id || null,
                 retailer_id || null, txDate,
                 Number(quantity), Number(price), disc,
-                margin, pStatus, notes?.trim() || null
+                margin, pMethod, pStatus, notes?.trim() || null
             ]
         );
+        const transactionId = Number(result.insertId);
 
         await conn.query(
             'UPDATE thans SET remaining_stock = remaining_stock - ? WHERE than_id = ? AND organization_id = ?',
@@ -173,20 +220,34 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
                 orgId,
                 than_id, Number(quantity),
                 than.warehouse_location || null,
-                Number(result.insertId),
+                transactionId,
                 `Sale to retailer ${retailer_id || 'walk-in'}`
             ]
         );
 
         await refreshMovementSpeed(conn, than_id, orgId);
 
-        if (retailer_id && pStatus !== 'paid') {
-            const saleTotal = Number(price) * Number(quantity) - disc;
+        let invoice = null;
+        if (generate_invoice) {
+            const invRes = await createInvoiceForSource(conn, orgId, {
+                transactionId,
+                retailerId: retailer_id ? Number(retailer_id) : null,
+                subtotal,
+                taxRate: effectiveTaxRate,
+                invoiceDate: txDate,
+                initialPaid: paidNow,
+                paymentMode: pMethod === 'credit' ? 'cash' : pMethod,
+                referenceNumber: reference_number,
+                notes: notes?.trim() || null,
+                updateRetailerBalance: true,
+            });
+            invoice = invRes.invoice;
+        } else if (retailer_id && pStatus !== 'paid') {
             await conn.query(
                 `UPDATE retailers
                  SET outstanding_balance = outstanding_balance + ?
                  WHERE retailer_id = ? AND organization_id = ?`,
-                [saleTotal, retailer_id, orgId]
+                [unpaidExposure, retailer_id, orgId]
             );
         }
 
@@ -194,7 +255,13 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
         del(`t:${orgId}:dashboard`).catch(() => {});
         del('dashboard').catch(() => {});
 
-        res.status(201).json({ success: true, transaction_id: Number(result.insertId), margin });
+        res.status(201).json({
+            success: true,
+            transaction_id: transactionId,
+            margin,
+            invoice_id: invoice?.invoice_id || null,
+            invoice_number: invoice?.invoice_number || null,
+        });
     } catch (err) {
         if (conn) await conn.rollback();
         logger.error({ err }, '[transactions] POST /');

@@ -230,20 +230,28 @@ router.get('/cockpit/dispatches', checkPermission('VIEW_QUOTATIONS'), async (req
               q.total_amount,
               q.updated_at        AS accepted_on,
               o.order_id,
+              o.order_number,
               o.status            AS order_status,
               o.expected_dispatch,
               o.notes             AS order_notes,
               d.dispatch_id,
+              d.transporter_name,
+              d.lr_number,
+              d.bale_count,
               d.vehicle_number,
               d.driver_name,
               d.tracking_number,
               d.dispatch_date,
               d.expected_delivery,
-              d.delivery_status
+              d.delivery_status,
+              inv.invoice_id,
+              inv.invoice_number,
+              inv.status          AS invoice_status
             FROM quotations q
-            LEFT JOIN customers  c ON c.customer_id  = q.customer_id AND c.organization_id = q.organization_id
-            LEFT JOIN orders     o ON o.quotation_id = q.quotation_id AND o.organization_id = q.organization_id
-            LEFT JOIN dispatches d ON d.order_id     = o.order_id AND d.organization_id = q.organization_id
+            LEFT JOIN customers  c   ON c.customer_id  = q.customer_id  AND c.organization_id = q.organization_id
+            LEFT JOIN orders     o   ON o.quotation_id = q.quotation_id AND o.organization_id = q.organization_id
+            LEFT JOIN dispatches d   ON d.order_id     = o.order_id     AND d.organization_id = q.organization_id
+            LEFT JOIN invoices   inv ON inv.order_id   = o.order_id     AND inv.organization_id = q.organization_id
             WHERE q.user_id = ? AND q.organization_id = ? AND q.status = 'accepted'
             ORDER BY q.updated_at DESC`, [req.user.user_id, orgId]);
 

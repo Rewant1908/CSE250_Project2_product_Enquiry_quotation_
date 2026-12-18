@@ -22,6 +22,13 @@ import { checkPermission } from '../middleware/checkPermission.js';
 import { getOrgId } from '../tenantContext.js';
 import { currentUsagePeriod, PLAN_LIMITS } from '../services/usageMeterService.js';
 import { auditFromReq } from '../services/auditService.js';
+import {
+    PLAN_CATALOG,
+    addDaysIso,
+    initiateGatewayPayment,
+    lookupKhaltiStatus,
+    activateSubscriptionBilling,
+} from '../services/saasBillingService.js';
 
 const router = Router();
 const VALID_INVITE_ROLES = ['admin', 'staff', 'dealer'];
@@ -439,6 +446,256 @@ router.get('/export', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
         });
     } catch (err) {
         logger.error({ err }, '[saas] GET /export');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── GET /api/saas/billing — Subscription Plans & Invoice History ──────────────
+router.get('/billing', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        const [org] = await conn.query(
+            `SELECT plan, plan_expires_at, max_users, max_ai_messages_mo FROM organizations WHERE organization_id = ?`,
+            [orgId]
+        );
+        const history = await conn.query(
+            `SELECT * FROM saas_billing_invoices
+             WHERE organization_id = ?
+             ORDER BY created_at DESC, billing_id DESC
+             LIMIT 50`,
+            [orgId]
+        );
+        res.json({
+            current_plan: org?.plan || 'starter',
+            plan_expires_at: org?.plan_expires_at || null,
+            plans: Object.values(PLAN_CATALOG),
+            history,
+        });
+    } catch (err) {
+        logger.error({ err }, '[saas] GET /billing');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/saas/billing/checkout — Initiate Plan Upgrade ───────────────────
+router.post('/billing/checkout', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
+    const {
+        plan,
+        billing_cycle = 'monthly',
+        payment_gateway = 'khalti',
+        reference_no,
+        notes,
+    } = req.body;
+
+    if (!['starter', 'growth', 'enterprise'].includes(plan)) {
+        return res.status(400).json({ error: 'plan must be starter, growth, or enterprise' });
+    }
+    if (!['monthly', 'annual'].includes(billing_cycle)) {
+        return res.status(400).json({ error: 'billing_cycle must be monthly or annual' });
+    }
+    if (!['khalti', 'esewa', 'bank_transfer', 'manual'].includes(payment_gateway)) {
+        return res.status(400).json({ error: 'Unsupported payment_gateway' });
+    }
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        const [org] = await conn.query(
+            `SELECT organization_id, name, plan FROM organizations WHERE organization_id = ? FOR UPDATE`,
+            [orgId]
+        );
+        if (!org) { await conn.rollback(); return res.status(404).json({ error: 'Organization not found' }); }
+
+        const spec = PLAN_CATALOG[plan];
+        const amount = billing_cycle === 'annual' ? spec.annual_npr : spec.monthly_npr;
+        const startIso = new Date().toISOString().slice(0, 10);
+        const endIso = addDaysIso(startIso, billing_cycle === 'annual' ? 365 : 30);
+
+        const tempNo = `SUB-TMP-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const ins = await conn.query(
+            `INSERT INTO saas_billing_invoices
+                (organization_id, billing_number, plan, billing_cycle, amount, currency, payment_gateway,
+                 gateway_txn_id, status, period_start, period_end, notes)
+             VALUES (?, ?, ?, ?, ?, 'NPR', ?, ?, 'pending', ?, ?, ?)`,
+            [
+                orgId,
+                tempNo,
+                plan,
+                billing_cycle,
+                amount,
+                payment_gateway,
+                reference_no?.trim() || null,
+                startIso,
+                endIso,
+                notes?.trim() || null,
+            ]
+        );
+        const billingId = Number(ins.insertId);
+        const billingNumber = `SUB-${startIso.slice(0, 4)}-${String(billingId).padStart(6, '0')}`;
+        await conn.query(
+            `UPDATE saas_billing_invoices SET billing_number = ? WHERE billing_id = ? AND organization_id = ?`,
+            [billingNumber, billingId, orgId]
+        );
+
+        // Starter free tier activates immediately
+        if (amount <= 0) {
+            const [bRow] = await conn.query(
+                `SELECT * FROM saas_billing_invoices WHERE billing_id = ? AND organization_id = ?`,
+                [billingId, orgId]
+            );
+            await activateSubscriptionBilling(conn, orgId, bRow, 'FREE-TIER');
+            await conn.commit();
+            auditFromReq(req, {
+                action: 'org.billing.downgrade',
+                resourceType: 'billing',
+                resourceId: billingId,
+                details: { plan, billing_cycle },
+            });
+            return res.status(201).json({
+                success: true,
+                activated: true,
+                billing: { ...bRow, status: 'paid' },
+            });
+        }
+
+        const gw = await initiateGatewayPayment({
+            billingNumber,
+            amount,
+            orgName: org.name,
+            gateway: payment_gateway,
+            returnUrl: `${config.frontendUrl}/`,
+        });
+
+        if (gw.pidx) {
+            await conn.query(
+                `UPDATE saas_billing_invoices SET gateway_pidx = ? WHERE billing_id = ? AND organization_id = ?`,
+                [gw.pidx, billingId, orgId]
+            );
+        }
+
+        await conn.commit();
+        const [saved] = await conn.query(
+            `SELECT * FROM saas_billing_invoices WHERE billing_id = ? AND organization_id = ?`,
+            [billingId, orgId]
+        );
+        auditFromReq(req, {
+            action: 'org.billing.checkout',
+            resourceType: 'billing',
+            resourceId: billingId,
+            details: { plan, billing_cycle, amount, payment_gateway },
+        });
+        res.status(201).json({
+            success: true,
+            activated: false,
+            billing: saved,
+            gateway: gw,
+        });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[saas] POST /billing/checkout');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/saas/billing/verify — Verify Gateway Payment & Upgrade Org ──────
+router.post('/billing/verify', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
+    const { billing_id, pidx, transaction_id } = req.body;
+    if (!billing_id && !pidx) {
+        return res.status(400).json({ error: 'billing_id or pidx is required' });
+    }
+
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        const [bRow] = billing_id
+            ? await conn.query(
+                `SELECT * FROM saas_billing_invoices WHERE billing_id = ? AND organization_id = ? FOR UPDATE`,
+                [Number(billing_id), orgId]
+              )
+            : await conn.query(
+                `SELECT * FROM saas_billing_invoices WHERE gateway_pidx = ? AND organization_id = ? FOR UPDATE`,
+                [String(pidx), orgId]
+              );
+        if (!bRow) { await conn.rollback(); return res.status(404).json({ error: 'Billing invoice not found' }); }
+        if (bRow.status === 'paid') {
+            await conn.commit();
+            return res.json({ success: true, already_paid: true, billing: bRow });
+        }
+
+        if (bRow.payment_gateway === 'bank_transfer' && !process.env.ALLOW_SELF_VERIFY_BANK) {
+            await conn.rollback();
+            return res.status(400).json({ error: 'Bank transfer invoices require Super-Admin approval' });
+        }
+
+        let txnId = transaction_id?.trim() || null;
+        if (bRow.payment_gateway === 'khalti' && bRow.gateway_pidx) {
+            const lookup = await lookupKhaltiStatus(bRow.gateway_pidx);
+            if (lookup.status !== 'Completed') {
+                await conn.rollback();
+                return res.status(402).json({ error: `Payment status is ${lookup.status}` });
+            }
+            txnId = txnId || lookup.transaction_id || null;
+        } else {
+            txnId = txnId || `${bRow.payment_gateway.toUpperCase()}-VER-${Date.now()}`;
+        }
+
+        await activateSubscriptionBilling(conn, orgId, bRow, txnId);
+        await conn.commit();
+
+        const [updatedOrg] = await conn.query(
+            `SELECT organization_id, plan, max_users, max_ai_messages_mo, plan_expires_at FROM organizations WHERE organization_id = ?`,
+            [orgId]
+        );
+        const [updatedBill] = await conn.query(
+            `SELECT * FROM saas_billing_invoices WHERE billing_id = ? AND organization_id = ?`,
+            [bRow.billing_id, orgId]
+        );
+        auditFromReq(req, {
+            action: 'org.billing.upgrade',
+            resourceType: 'billing',
+            resourceId: bRow.billing_id,
+            details: { plan: bRow.plan, amount: bRow.amount, gateway: bRow.payment_gateway, txnId },
+        });
+        res.json({ success: true, organization: updatedOrg, billing: updatedBill });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[saas] POST /billing/verify');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── POST /api/saas/super/billing/:billingId/approve — Super-Admin Bank Approval
+router.post('/super/billing/:billingId/approve', requireSuperAdmin, async (req, res) => {
+    const billingId = Number(req.params.billingId);
+    const { transaction_id } = req.body;
+    let conn;
+    try {
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+        const [bRow] = await conn.query(
+            `SELECT * FROM saas_billing_invoices WHERE billing_id = ? FOR UPDATE`,
+            [billingId]
+        );
+        if (!bRow) { await conn.rollback(); return res.status(404).json({ error: 'Billing invoice not found' }); }
+        if (bRow.status === 'paid') {
+            await conn.commit();
+            return res.json({ success: true, already_paid: true, billing: bRow });
+        }
+        await activateSubscriptionBilling(conn, bRow.organization_id, bRow, transaction_id?.trim() || `SUPER-APP-${Date.now()}`);
+        await conn.commit();
+        const [updatedBill] = await conn.query(`SELECT * FROM saas_billing_invoices WHERE billing_id = ?`, [billingId]);
+        res.json({ success: true, billing: updatedBill });
+    } catch (err) {
+        if (conn) await conn.rollback();
+        logger.error({ err }, '[saas] POST /super/billing/:billingId/approve');
         res.status(500).json({ error: err.message });
     } finally { if (conn) conn.release(); }
 });

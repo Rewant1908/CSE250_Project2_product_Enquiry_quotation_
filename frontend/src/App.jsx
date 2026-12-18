@@ -228,9 +228,10 @@ function App() {
                     onOrgUpdated={(updatedOrg) => {
                         const nextUser = {
                             ...user,
-                            org_name: updatedOrg.name,
-                            invoice_prefix: updatedOrg.invoice_prefix,
-                            logo_url: updatedOrg.logo_url,
+                            org_name: updatedOrg.name || user.org_name,
+                            invoice_prefix: updatedOrg.invoice_prefix || user.invoice_prefix,
+                            logo_url: updatedOrg.logo_url !== undefined ? updatedOrg.logo_url : user.logo_url,
+                            plan: updatedOrg.plan || user.plan,
                         }
                         localStorage.setItem(STORAGE_KEY, JSON.stringify(nextUser))
                         setUser(nextUser)

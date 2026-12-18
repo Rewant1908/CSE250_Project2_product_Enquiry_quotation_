@@ -12,6 +12,7 @@ describe('Admin ERP Order-to-Cash (Orders, Dispatches, Invoices, Payments)', () 
     let server
     let baseUrl
     let org1TaxRate = 18
+    let org1Prefix = 'KTI'
     let org2Id
     let user1Id
     let user2Id
@@ -39,9 +40,12 @@ describe('Admin ERP Order-to-Cash (Orders, Dispatches, Invoices, Payments)', () 
             })
         })
 
-        const [org1] = await pool.query(`SELECT tax_rate FROM organizations WHERE organization_id = 1 LIMIT 1`)
+        const [org1] = await pool.query(`SELECT tax_rate, invoice_prefix FROM organizations WHERE organization_id = 1 LIMIT 1`)
         if (org1?.tax_rate !== undefined && org1?.tax_rate !== null) {
             org1TaxRate = Number(org1.tax_rate)
+        }
+        if (org1?.invoice_prefix) {
+            org1Prefix = String(org1.invoice_prefix).replace(/[^A-Z0-9-]/gi, '').toUpperCase() || 'KTI'
         }
 
         const orgRes = await pool.query(
@@ -208,7 +212,7 @@ describe('Admin ERP Order-to-Cash (Orders, Dispatches, Invoices, Payments)', () 
         assert.equal(invRes.status, 201)
         const invBody = await invRes.json()
         quoteInvoiceId = invBody.invoice.invoice_id
-        assert.ok(invBody.invoice.invoice_number.startsWith('KTI-'))
+        assert.ok(invBody.invoice.invoice_number.startsWith(`${org1Prefix}-`))
         const expectedQuoteTotal = Math.round(2000 * (1 + org1TaxRate / 100) * 100) / 100
         assert.equal(Number(invBody.invoice.subtotal_amount), 2000)
         assert.equal(Number(invBody.invoice.total_amount), expectedQuoteTotal)

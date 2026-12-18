@@ -25,6 +25,10 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
     const [lastInviteUrl, setLastInviteUrl] = useState('')
 
     const [superOrgs, setSuperOrgs] = useState([])
+    const [billingInfo, setBillingInfo] = useState({ plans: [], history: [], plan_expires_at: null })
+    const [billingCycle, setBillingCycle] = useState('monthly')
+    const [payGateway, setPayGateway] = useState('khalti')
+    const [checkingOut, setCheckingOut] = useState('')
 
     const notify = (msg, type = 'success') => {
         setToast({ msg, type })
@@ -58,8 +62,12 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
             }
             setMembers(memRes.data?.members || [])
             setInvitations(memRes.data?.invitations || [])
-            const auditRes = await API.get('/saas/audit-logs?limit=60').catch(() => ({ data: { logs: [] } }))
+            const [auditRes, billRes] = await Promise.all([
+                API.get('/saas/audit-logs?limit=60').catch(() => ({ data: { logs: [] } })),
+                API.get('/saas/billing').catch(() => ({ data: { plans: [], history: [] } })),
+            ])
             setAuditLogs(auditRes.data?.logs || [])
+            setBillingInfo(billRes.data || { plans: [], history: [] })
             if (user?.platform_role === 'super_admin') {
                 const sRes = await API.get('/saas/super/organizations').catch(() => ({ data: { organizations: [] } }))
                 setSuperOrgs(sRes.data?.organizations || [])
@@ -159,6 +167,43 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
         }
     }
 
+    const handleSubscribe = async (planId) => {
+        setCheckingOut(planId)
+        try {
+            const res = await API.post('/saas/billing/checkout', {
+                plan: planId,
+                billing_cycle: billingCycle,
+                payment_gateway: payGateway,
+            })
+            if (res.data?.activated) {
+                notify(`Plan switched to ${planId.toUpperCase()}`, 'success')
+            } else if (res.data?.gateway?.payment_url) {
+                window.open(res.data.gateway.payment_url, '_blank', 'noopener')
+                notify(`Checkout initiated via ${payGateway}. Complete payment and click Verify.`, 'success')
+            } else {
+                notify(`Invoice ${res.data?.billing?.billing_number} created (${payGateway}). Click Verify/Confirm to activate.`, 'success')
+            }
+            await loadAll()
+        } catch (err) {
+            notify(err?.response?.data?.error || 'Checkout failed', 'error')
+        } finally {
+            setCheckingOut('')
+        }
+    }
+
+    const handleVerifyBilling = async (billingId) => {
+        try {
+            const res = await API.post('/saas/billing/verify', { billing_id: billingId })
+            notify(`Plan upgraded to ${String(res.data?.organization?.plan || '').toUpperCase()}!`, 'success')
+            if (onOrgUpdated && res.data?.organization && org) {
+                onOrgUpdated({ ...org, plan: res.data.organization.plan })
+            }
+            await loadAll()
+        } catch (err) {
+            notify(err?.response?.data?.error || 'Verification failed', 'error')
+        }
+    }
+
     const seatPct = usage ? Math.min(100, Math.round((usage.active_members / Math.max(1, usage.max_users)) * 100)) : 0
     const aiPct   = usage ? Math.min(100, Math.round((usage.ai_messages_used / Math.max(1, usage.max_ai_messages_mo)) * 100)) : 0
 
@@ -178,7 +223,7 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
                 <div style={{ display: 'flex', gap: 8, padding: '10px 24px', borderBottom: '1px solid #e2e8f0', flexWrap: 'wrap', background: '#f8fafc' }}>
                     <button className={`btn ${tab === 'settings' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('settings')}>🏢 Branding &amp; Tax</button>
                     <button className={`btn ${tab === 'team' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('team')}>👥 Team &amp; Invites ({members.length})</button>
-                    <button className={`btn ${tab === 'usage' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('usage')}>📊 Plan &amp; AI Metering</button>
+                    <button className={`btn ${tab === 'usage' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('usage')}>💳 Plan &amp; Billing</button>
                     <button className={`btn ${tab === 'audit' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('audit')}>🧾 Audit &amp; Export ({auditLogs.length})</button>
                     {user?.platform_role === 'super_admin' && (
                         <button className={`btn ${tab === 'super' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('super')}>🛡️ Super-Admin Console</button>
@@ -361,7 +406,82 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
                             </div>
                             <div style={{ fontSize: 13, color: '#475569' }}>
                                 Active Catalogue Products: <strong>{usage.total_products}</strong> · Active Plan: <strong style={{ textTransform: 'uppercase' }}>{org?.plan}</strong>
+                                {billingInfo?.plan_expires_at && ` · Valid until ${String(billingInfo.plan_expires_at).slice(0, 10)}`}
                             </div>
+
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, paddingTop: 10, borderTop: '1px solid #e2e8f0' }}>
+                                <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12 }}>
+                                    <strong>Billing Cycle:</strong>
+                                    <button type="button" className={`btn ${billingCycle === 'monthly' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 11, padding: '3px 10px' }} onClick={() => setBillingCycle('monthly')}>Monthly</button>
+                                    <button type="button" className={`btn ${billingCycle === 'annual' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 11, padding: '3px 10px' }} onClick={() => setBillingCycle('annual')}>Annual (2 mo free)</button>
+                                </div>
+                                <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12 }}>
+                                    <strong>Gateway:</strong>
+                                    <select className="input" style={{ width: 'auto', fontSize: 12, padding: '4px 8px' }} value={payGateway} onChange={e => setPayGateway(e.target.value)}>
+                                        <option value="khalti">Khalti ePayment</option>
+                                        <option value="esewa">eSewa</option>
+                                        <option value="bank_transfer">Bank Transfer (Manual Approval)</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
+                                {(billingInfo.plans || []).map(pl => {
+                                    const price = billingCycle === 'annual' ? pl.annual_npr : pl.monthly_npr
+                                    const isCurrent = org?.plan === pl.id
+                                    return (
+                                        <div key={pl.id} style={{ border: isCurrent ? '2px solid #8f1d1d' : '1px solid #e2e8f0', borderRadius: 8, padding: 12, background: isCurrent ? '#fffaf9' : '#ffffff' }}>
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                                <strong>{pl.name}</strong>
+                                                {isCurrent && <span style={{ fontSize: 10, background: '#8f1d1d', color: '#fff', padding: '2px 6px', borderRadius: 6, fontWeight: 700 }}>ACTIVE</span>}
+                                            </div>
+                                            <div style={{ fontSize: 18, fontWeight: 800, margin: '6px 0', color: '#0f172a' }}>
+                                                {price === 0 ? 'Free' : `NPR ${price.toLocaleString('en-IN')}`}
+                                                {price > 0 && <span style={{ fontSize: 11, fontWeight: 400, color: '#64748b' }}>/{billingCycle === 'annual' ? 'yr' : 'mo'}</span>}
+                                            </div>
+                                            <ul style={{ margin: '6px 0 10px', paddingLeft: 16, fontSize: 11, color: '#475569' }}>
+                                                {(pl.features || []).map((ft, idx) => <li key={idx}>{ft}</li>)}
+                                            </ul>
+                                            <button type="button" className="btn btn-primary" style={{ width: '100%', fontSize: 12 }}
+                                                disabled={isCurrent || checkingOut === pl.id}
+                                                onClick={() => handleSubscribe(pl.id)}>
+                                                {isCurrent ? 'Current Plan' : checkingOut === pl.id ? 'Processing…' : `Choose ${pl.name}`}
+                                            </button>
+                                        </div>
+                                    )
+                                })}
+                            </div>
+
+                            {(billingInfo.history || []).length > 0 && (
+                                <div>
+                                    <h4 style={{ margin: '8px 0 6px', fontSize: 13 }}>Subscription Billing History</h4>
+                                    <table className="detail-table" style={{ width: '100%', fontSize: 12 }}>
+                                        <thead><tr><th>Invoice #</th><th>Plan</th><th>Amount</th><th>Gateway</th><th>Status</th><th>Action</th></tr></thead>
+                                        <tbody>
+                                            {billingInfo.history.map(b => (
+                                                <tr key={b.billing_id}>
+                                                    <td><strong>{b.billing_number}</strong></td>
+                                                    <td style={{ textTransform: 'capitalize' }}>{b.plan} ({b.billing_cycle})</td>
+                                                    <td>{b.currency} {Number(b.amount).toLocaleString('en-IN')}</td>
+                                                    <td style={{ textTransform: 'uppercase' }}>{b.payment_gateway}</td>
+                                                    <td>{b.status}</td>
+                                                    <td>
+                                                        {b.status === 'pending' && b.payment_gateway !== 'bank_transfer' && (
+                                                            <button type="button" className="btn btn-accept" style={{ fontSize: 11, padding: '2px 8px' }}
+                                                                onClick={() => handleVerifyBilling(b.billing_id)}>
+                                                                Verify &amp; Activate
+                                                            </button>
+                                                        )}
+                                                        {b.status === 'pending' && b.payment_gateway === 'bank_transfer' && (
+                                                            <span style={{ fontSize: 11, color: '#b45309' }}>Awaiting Super-Admin</span>
+                                                        )}
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
                         </div>
                     )}
 

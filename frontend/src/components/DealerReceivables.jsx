@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import API from '../api'
+import TaxInvoiceModal from './TaxInvoiceModal'
 
 const fmt = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })
 
@@ -19,6 +20,7 @@ export default function DealerReceivables({ user }) {
     const [data, setData]     = useState(null)
     const [loading, setLoading] = useState(true)
     const [error, setError]   = useState(null)
+    const [activeInvoiceId, setActiveInvoiceId] = useState(null)
 
     const load = useCallback(async () => {
         setLoading(true); setError(null)
@@ -36,7 +38,7 @@ export default function DealerReceivables({ user }) {
 
     const rows    = data?.rows    || []
     const buckets = data?.buckets || {}
-    const total   = rows.reduce((s, r) => s + Number(r.total_amount || 0), 0)
+    const total   = rows.reduce((s, r) => s + Number(r.balance_due ?? r.total_amount ?? 0), 0)
 
     return (
         <div>
@@ -74,45 +76,73 @@ export default function DealerReceivables({ user }) {
                         <table className="kt-table">
                             <thead>
                                 <tr>
-                                    <th>Quotation</th>
+                                    <th>Quotation / Order</th>
+                                    <th>Invoice</th>
                                     <th>Customer</th>
-                                    <th style={{ textAlign: 'right' }}>Amount (NPR)</th>
-                                    <th>Accepted On</th>
-                                    <th style={{ textAlign: 'center' }}>Days Out</th>
-                                    <th>Ageing</th>
+                                    <th style={{ textAlign: 'right' }}>Total / Paid</th>
+                                    <th style={{ textAlign: 'right' }}>Balance Due</th>
+                                    <th>Due / Ageing</th>
+                                    <th></th>
                                 </tr>
                             </thead>
                             <tbody>
                                 {rows.map(r => {
                                     const style = BUCKET_COLOR[r.ageing_bucket] || BUCKET_COLOR['90+ days']
+                                    const bal = Number(r.balance_due ?? r.total_amount ?? 0)
+                                    const invStatus = r.invoice_status || 'unbilled'
                                     return (
                                         <tr key={r.quotation_id}>
                                             <td style={{ fontWeight: 600, color: 'var(--kt-primary)' }}>
-                                                {r.quotation_number || `#${r.quotation_id}`}
+                                                <div>{r.quotation_number || `#${r.quotation_id}`}</div>
+                                                {r.order_number && <div style={{ fontSize: 11, color: 'var(--kt-text-muted)' }}>{r.order_number}</div>}
+                                            </td>
+                                            <td style={{ fontSize: 12 }}>
+                                                {r.invoice_number ? (
+                                                    <>
+                                                        <div style={{ fontWeight: 700 }}>{r.invoice_number}</div>
+                                                        <span style={{
+                                                            fontSize: 10, fontWeight: 700, textTransform: 'uppercase',
+                                                            color: invStatus === 'paid' ? '#15803d' : invStatus === 'overdue' ? '#b91c1c' : '#b45309'
+                                                        }}>{invStatus}</span>
+                                                    </>
+                                                ) : <span style={{ color: 'var(--kt-text-muted)' }}>Pending bill</span>}
                                             </td>
                                             <td>
                                                 <div>{r.customer_name || '—'}</div>
                                                 {r.contact_phone && <div style={{ fontSize: 11, color: 'var(--kt-text-muted)' }}>{r.contact_phone}</div>}
                                             </td>
-                                            <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>
-                                                {fmt(r.total_amount)}
+                                            <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontSize: 12 }}>
+                                                <div>NPR {fmt(r.invoice_total ?? r.total_amount)}</div>
+                                                {Number(r.amount_paid || 0) > 0 && (
+                                                    <div style={{ color: '#15803d' }}>Paid: {fmt(r.amount_paid)}</div>
+                                                )}
                                             </td>
-                                            <td style={{ color: 'var(--kt-text-muted)', fontSize: 12 }}>
-                                                {r.accepted_on?.slice(0, 10) || '—'}
-                                            </td>
-                                            <td style={{ textAlign: 'center', fontWeight: 700, color: style.text }}>
-                                                {r.days_outstanding}d
+                                            <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontWeight: 700, color: bal > 0 ? '#b91c1c' : '#15803d' }}>
+                                                {bal > 0 ? `NPR ${fmt(bal)}` : 'Settled'}
                                             </td>
                                             <td>
-                                                <span style={{
-                                                    background: style.badge,
-                                                    color: style.badgeText,
-                                                    borderRadius: 12,
-                                                    padding: '2px 10px',
-                                                    fontSize: 11,
-                                                    fontWeight: 600,
-                                                    whiteSpace: 'nowrap',
-                                                }}>{r.ageing_bucket}</span>
+                                                <div style={{ fontSize: 11, color: 'var(--kt-text-muted)', marginBottom: 3 }}>
+                                                    {r.due_date ? `Due: ${String(r.due_date).slice(0, 10)}` : `Accepted: ${r.accepted_on?.slice(0, 10) || '—'}`}
+                                                </div>
+                                                {bal > 0 && (
+                                                    <span style={{
+                                                        background: style.badge,
+                                                        color: style.badgeText,
+                                                        borderRadius: 12,
+                                                        padding: '2px 10px',
+                                                        fontSize: 11,
+                                                        fontWeight: 600,
+                                                        whiteSpace: 'nowrap',
+                                                    }}>{r.ageing_bucket} ({r.days_outstanding}d)</span>
+                                                )}
+                                            </td>
+                                            <td>
+                                                {r.invoice_id && (
+                                                    <button type="button" className="kt-btn kt-btn-secondary kt-btn-sm"
+                                                        onClick={() => setActiveInvoiceId(r.invoice_id)}>
+                                                        🧾 View
+                                                    </button>
+                                                )}
                                             </td>
                                         </tr>
                                     )
@@ -122,6 +152,13 @@ export default function DealerReceivables({ user }) {
                     </div>
                 )}
             </div>
+
+            <TaxInvoiceModal
+                invoiceId={activeInvoiceId}
+                endpointPrefix="/dealers/cockpit/invoices"
+                readOnly
+                onClose={() => setActiveInvoiceId(null)}
+            />
         </div>
     )
 }

@@ -26,6 +26,23 @@ const DELIVERY_STATUS_STYLE = {
     returned:           { color: '#b91c1c', label: 'Returned' },
 }
 
+const PROGRESS_STEPS = ['confirmed', 'processing', 'packed', 'dispatched', 'delivered']
+
+function OrderTimeline({ status }) {
+    const idx = PROGRESS_STEPS.indexOf(status)
+    if (idx === -1) return null
+    return (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 3, marginTop: 4 }}>
+            {PROGRESS_STEPS.map((s, i) => (
+                <span key={s} title={s} style={{
+                    width: 14, height: 4, borderRadius: 2,
+                    background: i <= idx ? '#15803d' : '#e2e8f0',
+                }} />
+            ))}
+        </div>
+    )
+}
+
 export default function DealerDispatches({ user }) {
     const [rows, setRows]           = useState([])
     const [migPending, setMigPending] = useState(false)
@@ -100,13 +117,13 @@ export default function DealerDispatches({ user }) {
                         <table className="kt-table">
                             <thead>
                                 <tr>
-                                    <th>Quotation</th>
+                                    <th>Quotation / Order</th>
                                     <th>Customer</th>
                                     <th style={{ textAlign: 'right' }}>Amount (NPR)</th>
-                                    <th>Order Status</th>
-                                    <th>Dispatch Date</th>
+                                    <th>Order Progress</th>
+                                    <th>Transporter &amp; Bilty (LR)</th>
                                     <th>Delivery Status</th>
-                                    <th>Tracking</th>
+                                    <th>Invoice</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -116,7 +133,8 @@ export default function DealerDispatches({ user }) {
                                     return (
                                         <tr key={r.quotation_id}>
                                             <td style={{ fontWeight: 600, color: 'var(--kt-primary)' }}>
-                                                {r.quotation_number || `#${r.quotation_id}`}
+                                                <div>{r.quotation_number || `#${r.quotation_id}`}</div>
+                                                {r.order_number && <div style={{ fontSize: 11, color: 'var(--kt-text-muted)' }}>{r.order_number}</div>}
                                             </td>
                                             <td>{r.customer_name || '—'}</td>
                                             <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>
@@ -124,29 +142,49 @@ export default function DealerDispatches({ user }) {
                                             </td>
                                             <td>
                                                 {os ? (
-                                                    <span style={{
-                                                        background: os.bg, color: os.color,
-                                                        borderRadius: 12, padding: '2px 10px',
-                                                        fontSize: 11, fontWeight: 600,
-                                                    }}>{os.label}</span>
+                                                    <div>
+                                                        <span style={{
+                                                            background: os.bg, color: os.color,
+                                                            borderRadius: 12, padding: '2px 10px',
+                                                            fontSize: 11, fontWeight: 600,
+                                                        }}>{os.label}</span>
+                                                        <OrderTimeline status={r.order_status} />
+                                                    </div>
                                                 ) : (
                                                     <span style={{ color: 'var(--kt-text-muted)', fontSize: 12 }}>Awaiting</span>
                                                 )}
                                             </td>
-                                            <td style={{ color: 'var(--kt-text-muted)', fontSize: 12 }}>
-                                                {r.dispatch_date || '—'}
+                                            <td style={{ fontSize: 12 }}>
+                                                {r.transporter_name || r.lr_number || r.tracking_number || r.vehicle_number ? (
+                                                    <div>
+                                                        {r.transporter_name && <div style={{ fontWeight: 600 }}>{r.transporter_name}</div>}
+                                                        {(r.lr_number || r.tracking_number) && (
+                                                            <div>LR: <strong style={{ fontFamily: 'monospace' }}>{r.lr_number || r.tracking_number}</strong></div>
+                                                        )}
+                                                        <div style={{ color: 'var(--kt-text-muted)', fontSize: 11 }}>
+                                                            {[r.vehicle_number, r.bale_count ? `${r.bale_count} bales` : null].filter(Boolean).join(' · ')}
+                                                        </div>
+                                                    </div>
+                                                ) : <span style={{ color: 'var(--kt-text-muted)' }}>—</span>}
                                             </td>
                                             <td>
                                                 {ds ? (
-                                                    <span style={{ fontWeight: 600, color: ds.color, fontSize: 12 }}>
-                                                        {ds.label}
-                                                    </span>
+                                                    <div>
+                                                        <span style={{ fontWeight: 600, color: ds.color, fontSize: 12 }}>
+                                                            {ds.label}
+                                                        </span>
+                                                        {r.dispatch_date && <div style={{ fontSize: 11, color: 'var(--kt-text-muted)' }}>{String(r.dispatch_date).slice(0, 10)}</div>}
+                                                    </div>
                                                 ) : (
                                                     <span style={{ color: 'var(--kt-text-muted)', fontSize: 12 }}>Not dispatched</span>
                                                 )}
                                             </td>
                                             <td style={{ fontSize: 12 }}>
-                                                {r.tracking_number || <span style={{ color: 'var(--kt-text-muted)' }}>No tracking</span>}
+                                                {r.invoice_number ? (
+                                                    <span style={{ fontWeight: 600, color: r.invoice_status === 'paid' ? '#15803d' : '#b45309' }}>
+                                                        {r.invoice_number} ({r.invoice_status})
+                                                    </span>
+                                                ) : <span style={{ color: 'var(--kt-text-muted)' }}>—</span>}
                                             </td>
                                         </tr>
                                     )

@@ -73,6 +73,12 @@ function App() {
     })
     const [activeTab, setActiveTab]           = useState(0)
     const [sessionExpired, setSessionExpired] = useState(false)
+    const [prefillThan, setPrefillThan]       = useState(null)
+
+    const handleQuoteThan = (thanOffer) => {
+        setPrefillThan(thanOffer)
+        setActiveTab(2) // Create Quotation tab
+    }
 
     const handleLogin = (u) => {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(u))
@@ -181,13 +187,13 @@ function App() {
             </nav>
             <main className="kt-content">
                 <TabErrorBoundary tabKey={activeTab}>
-                    {activeTab === 0 && <DealerDashboard     user={user} />}
+                    {activeTab === 0 && <DealerDashboard     user={user} onQuoteThan={handleQuoteThan} />}
                     {activeTab === 1 && <CustomerForm        user={user} />}
-                    {activeTab === 2 && <QuotationForm       user={user} />}
+                    {activeTab === 2 && <QuotationForm       user={user} prefillThan={prefillThan} onPrefillConsumed={() => setPrefillThan(null)} />}
                     {activeTab === 3 && <QuotationHistory    user={user} />}
                     {activeTab === 4 && <DealerReceivables   user={user} />}
                     {activeTab === 5 && <DealerPendingOrders user={user} />}
-                    {activeTab === 6 && <DealerAgeingStock   user={user} />}
+                    {activeTab === 6 && <DealerAgeingStock   user={user} onQuoteThan={handleQuoteThan} />}
                     {activeTab === 7 && <DealerDispatches    user={user} />}
                 </TabErrorBoundary>
             </main>

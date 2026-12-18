@@ -118,9 +118,10 @@ const fmt = (n, dec = 2) =>
 
 // ── component ────────────────────────────────────────────────────────────────
 
-export default function DealerDashboard({ user }) {
+export default function DealerDashboard({ user, onQuoteThan }) {
     const [activeTab,   setActiveTab]   = useState('overview')
     const [quotations,  setQuotations]  = useState([])
+    const [cockpitMeta, setCockpitMeta] = useState(null)
     const [loading,     setLoading]     = useState(true)
     const [error,       setError]       = useState(null)
 
@@ -128,8 +129,12 @@ export default function DealerDashboard({ user }) {
         setLoading(true)
         setError(null)
         try {
-            const res = await API.get('/quotations')
-            setQuotations(Array.isArray(res.data) ? res.data : [])
+            const [qRes, kRes] = await Promise.all([
+                API.get('/quotations'),
+                API.get('/dealers/cockpit/kpis').catch(() => ({ data: null })),
+            ])
+            setQuotations(Array.isArray(qRes.data) ? qRes.data : [])
+            setCockpitMeta(kRes?.data || null)
         } catch {
             setError('Could not load your quotations. Please try again.')
         } finally {
@@ -186,7 +191,7 @@ export default function DealerDashboard({ user }) {
                 return <DealerPendingOrders user={user} />
 
             case 'stock':
-                return <DealerAgeingStock user={user} />
+                return <DealerAgeingStock user={user} onQuoteThan={onQuoteThan} />
 
             case 'dispatch':
                 return <DealerDispatches user={user} />
@@ -246,6 +251,19 @@ export default function DealerDashboard({ user }) {
                                 <span className="kt-stat-value" style={{ color: 'var(--kt-danger)' }}>{declined}</span>
                                 <span className="kt-stat-sub">Not proceeding</span>
                             </div>
+                            {cockpitMeta?.credit && (
+                                <div className="kt-stat-card">
+                                    <span className="kt-stat-label">Credit Exposure</span>
+                                    <span className="kt-stat-value" style={{ fontSize: 18, color: Number(cockpitMeta.credit.outstanding_balance) > 0 ? '#b91c1c' : 'var(--kt-success)' }}>
+                                        {cockpitMeta.org?.currency || 'NPR'} {fmt(cockpitMeta.credit.outstanding_balance, 0)}
+                                    </span>
+                                    <span className="kt-stat-sub">
+                                        {Number(cockpitMeta.credit.credit_limit) > 0
+                                            ? `Limit: ${cockpitMeta.org?.currency || 'NPR'} ${fmt(cockpitMeta.credit.credit_limit, 0)}`
+                                            : `${cockpitMeta.credit.retailer_count || 0} linked account(s)`}
+                                    </span>
+                                </div>
+                            )}
                         </div>
 
                         {/* ── Accepted value banner ──────────────────────────── */}

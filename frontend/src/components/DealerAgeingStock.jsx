@@ -14,7 +14,7 @@ const SPEED_STYLE = {
     dead: { bg: '#fef2f2', border: '#fecaca', badge: '#fee2e2', badgeText: '#991b1b', label: 'Clearance' },
 }
 
-export default function DealerAgeingStock({ user }) {
+export default function DealerAgeingStock({ user, onQuoteThan }) {
     const [rows, setRows]       = useState([])
     const [filter, setFilter]   = useState('all')   // 'all' | 'slow' | 'dead'
     const [loading, setLoading] = useState(true)
@@ -126,6 +126,15 @@ export default function DealerAgeingStock({ user }) {
                                 <div style={{ fontSize: 12, color: 'var(--kt-text-muted)', marginBottom: 8 }}>
                                     {[r.fabric_type, r.color, r.design].filter(Boolean).join(' · ')}
                                     {r.gsm ? ` · ${r.gsm} GSM` : ''}
+                                    {(r.shade_lot || r.width_inches || r.finish_type) && (
+                                        <div style={{ fontSize: 11, marginTop: 2 }}>
+                                            {[
+                                                r.shade_lot ? `Shade: ${r.shade_lot}` : null,
+                                                r.width_inches ? `W: ${r.width_inches}"` : null,
+                                                r.finish_type || null,
+                                            ].filter(Boolean).join(' · ')}
+                                        </div>
+                                    )}
                                 </div>
 
                                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
@@ -154,13 +163,21 @@ export default function DealerAgeingStock({ user }) {
                                     </div>
                                 )}
 
-                                <div style={{
-                                    marginTop: 8,
-                                    background: ss.badge, color: ss.badgeText,
-                                    borderRadius: 6, padding: '3px 8px',
-                                    display: 'inline-block', fontSize: 11, fontWeight: 600,
-                                }}>
-                                    {ss.label}
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, gap: 8 }}>
+                                    <div style={{
+                                        background: ss.badge, color: ss.badgeText,
+                                        borderRadius: 6, padding: '3px 8px',
+                                        display: 'inline-block', fontSize: 11, fontWeight: 600,
+                                    }}>
+                                        {r.is_clearance === 1 ? 'Clearance Marked' : ss.label}
+                                    </div>
+                                    {onQuoteThan && (
+                                        <button type="button" className="kt-btn kt-btn-primary kt-btn-sm"
+                                            style={{ fontSize: 11, padding: '4px 10px' }}
+                                            onClick={() => onQuoteThan(r)}>
+                                            ⚡ Quote Roll
+                                        </button>
+                                    )}
                                 </div>
                             </div>
                         )

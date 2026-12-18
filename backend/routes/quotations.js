@@ -175,7 +175,7 @@ router.get('/', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
                        q.user_id, c.customer_name, c.contact_phone,
                        q.total_amount, q.status, q.decline_reason, q.created_at,
                        o.order_id, o.order_number, o.status AS order_status,
-                       d.delivery_status,
+                       d.delivery_status, d.transporter_name, d.lr_number, d.vehicle_number,
                        inv.invoice_id, inv.invoice_number, inv.status AS invoice_status
                 FROM quotations q
                 LEFT JOIN customers c  ON c.customer_id  = q.customer_id  AND c.organization_id = q.organization_id
@@ -214,6 +214,7 @@ router.get('/:id', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
                    COALESCE(p.product_name, 'Unknown Product') AS product_name,
                    COALESCE(t.than_code, '')                   AS than_code,
                    COALESCE(t.fabric_type, '')                 AS fabric_type,
+                   t.shade_lot, t.width_inches,
                    qi.quantity, qi.unit_price_at_time,
                    (qi.quantity * qi.unit_price_at_time)       AS line_total
             FROM quotation_items qi

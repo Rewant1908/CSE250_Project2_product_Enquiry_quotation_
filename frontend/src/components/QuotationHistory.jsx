@@ -500,7 +500,7 @@ export default function QuotationHistory({ user }) {
                         <thead>
                             <tr>
                                 <th>#</th><th>Customer</th><th>Total (NPR)</th>
-                                <th>Status</th><th>Date</th><th>Actions</th>
+                                <th>Status</th><th>Fulfillment / Invoice</th><th>Date</th><th>Actions</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -516,6 +516,25 @@ export default function QuotationHistory({ user }) {
                                         </td>
                                         <td>
                                             <span className={BADGE_CLASS[q.status] || 'kt-badge'}>{q.status}</span>
+                                        </td>
+                                        <td style={{ fontSize: 12 }}>
+                                            {q.status === 'accepted' ? (
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                                    <span><strong>{q.order_number || 'Order pending'}</strong>{q.order_status ? ` · ${q.order_status}` : ''}</span>
+                                                    {q.delivery_status && (
+                                                        <span style={{ color: 'var(--kt-text-muted)' }}>
+                                                            🚚 {q.delivery_status}{q.lr_number ? ` (LR: ${q.lr_number})` : ''}
+                                                        </span>
+                                                    )}
+                                                    {q.invoice_id && (
+                                                        <button type="button" className="kt-btn kt-btn-sm kt-btn-secondary"
+                                                            style={{ width: 'fit-content', fontSize: 11, padding: '2px 8px', marginTop: 2 }}
+                                                            onClick={() => setActiveInvoiceId(q.invoice_id)}>
+                                                            🧾 {q.invoice_number} ({q.invoice_status})
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            ) : <span style={{ color: 'var(--kt-text-muted)' }}>—</span>}
                                         </td>
                                         <td style={{ color: 'var(--kt-text-muted)', fontSize: 12 }}>
                                             {q.created_at?.slice(0, 10) || '—'}
@@ -537,7 +556,7 @@ export default function QuotationHistory({ user }) {
                                     </tr>
                                     {selected === q.quotation_id && detail && (
                                         <tr>
-                                            <td colSpan={6}>
+                                            <td colSpan={7}>
                                                 <div style={{ background: 'var(--kt-surface-2)', border: '1px solid var(--kt-border)', borderRadius: 'var(--kt-radius-md)', padding: '16px 20px', margin: '4px 0' }}>
                                                     <p style={{ fontWeight: 700, marginBottom: 8, color: 'var(--kt-text)' }}>
                                                         {detail.quotation_number || `#${detail.quotation_id}`} · {detail.customer_name}
@@ -547,11 +566,22 @@ export default function QuotationHistory({ user }) {
                                                         <p style={{ color: 'var(--kt-danger)', fontSize: 13, marginBottom: 10 }}>Reason: {detail.decline_reason}</p>
                                                     )}
                                                     <table className="kt-table">
-                                                        <thead><tr><th>Product</th><th>Qty (m)</th><th>Unit Price</th><th>Line Total</th></tr></thead>
+                                                        <thead><tr><th>Product / Roll</th><th>Qty (m)</th><th>Unit Price</th><th>Line Total</th></tr></thead>
                                                         <tbody>
                                                             {(detail.items || []).map((item, i) => (
                                                                 <tr key={i}>
-                                                                    <td>{item.product_name}</td>
+                                                                    <td>
+                                                                        <div>{item.product_name}</div>
+                                                                        {(item.than_code || item.shade_lot || item.width_inches) && (
+                                                                            <div style={{ fontSize: 11, color: 'var(--kt-text-muted)' }}>
+                                                                                {[
+                                                                                    item.than_code ? `Roll ${item.than_code}` : null,
+                                                                                    item.shade_lot ? `Shade ${item.shade_lot}` : null,
+                                                                                    item.width_inches ? `${item.width_inches}"` : null,
+                                                                                ].filter(Boolean).join(' · ')}
+                                                                            </div>
+                                                                        )}
+                                                                    </td>
                                                                     <td>{item.quantity}</td>
                                                                     <td>NPR {Number(item.unit_price_at_time ?? item.unit_price ?? 0).toFixed(2)}</td>
                                                                     <td>NPR {Number(item.line_total).toFixed(2)}</td>
@@ -569,6 +599,13 @@ export default function QuotationHistory({ user }) {
                     </table>
                 </div>
             )}
+
+            <TaxInvoiceModal
+                invoiceId={activeInvoiceId}
+                endpointPrefix="/dealers/cockpit/invoices"
+                readOnly
+                onClose={() => setActiveInvoiceId(null)}
+            />
         </div>
     )
 }

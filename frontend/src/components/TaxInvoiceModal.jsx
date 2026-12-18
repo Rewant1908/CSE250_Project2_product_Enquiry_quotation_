@@ -11,7 +11,7 @@ const STATUS_STYLE = {
     overdue: { bg: '#fee2e2', color: '#991b1b' },
 }
 
-export default function TaxInvoiceModal({ invoiceId, onClose, onPaid }) {
+export default function TaxInvoiceModal({ invoiceId, onClose, onPaid, endpointPrefix = '/invoices', readOnly = false }) {
     const [invoice, setInvoice] = useState(null)
     const [loading, setLoading] = useState(true)
     const [error, setError]     = useState('')
@@ -24,7 +24,7 @@ export default function TaxInvoiceModal({ invoiceId, onClose, onPaid }) {
         if (!invoiceId) return
         setLoading(true); setError('')
         try {
-            const res = await API.get(`/invoices/${invoiceId}`)
+            const res = await API.get(`${endpointPrefix}/${invoiceId}`)
             setInvoice(res.data)
             const bal = Number(res.data.balance_due ?? (res.data.total_amount - res.data.amount_paid))
             setPayAmt(bal > 0 ? bal.toFixed(2) : '')
@@ -33,7 +33,7 @@ export default function TaxInvoiceModal({ invoiceId, onClose, onPaid }) {
         } finally {
             setLoading(false)
         }
-    }, [invoiceId])
+    }, [invoiceId, endpointPrefix])
 
     useEffect(() => { load() }, [load])
 
@@ -166,8 +166,8 @@ export default function TaxInvoiceModal({ invoiceId, onClose, onPaid }) {
                                 </div>
                             </div>
 
-                            {/* Quick Payment Collection */}
-                            {balanceDue > 0 && (
+                            {/* Quick Payment Collection (Admin only) */}
+                            {!readOnly && balanceDue > 0 && (
                                 <form onSubmit={handleCollect} style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: '10px 12px', marginBottom: 12 }}>
                                     <div style={{ fontSize: 12, fontWeight: 700, color: '#166534', marginBottom: 6 }}>Record Payment Against This Invoice</div>
                                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>

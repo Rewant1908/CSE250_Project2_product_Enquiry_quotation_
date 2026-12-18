@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import API from '../api'
+import { useLiveSync } from '../utils/portalSync'
 import TaxInvoiceModal from './TaxInvoiceModal'
 
 const money = v => `NPR ${Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
@@ -60,6 +61,7 @@ export default function SaleRecorder({ user }) {
     }, [authHeader])
 
     useEffect(() => { loadAll() }, [loadAll])
+    useLiveSync(loadAll)
 
     // Close dropdown when clicking outside
     useEffect(() => {

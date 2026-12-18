@@ -3,7 +3,8 @@
 // All queries are constrained by assigned user_id to prevent cross-dealer leakage.
 
 import { getOrgId } from '../../tenantContext.js'
-import { getOrgBillingConfig } from '../../services/orderToCashService.js'
+import { createQuotationTransactional, getOrgBillingConfig } from '../../services/orderToCashService.js'
+import { invalidatePortalCaches } from '../../services/cacheInvalidation.js'
 
 const DEAD_STOCK_LONG_IDLE_DAYS = 60
 const DISCOUNT_SLOW = 10
@@ -317,71 +318,75 @@ export function buildDealerTools(userId, explicitOrgId) {
         if (!Array.isArray(args.items) || args.items.length === 0) {
           return { error: 'At least one item is required.' }
         }
-        let [cust] = await db.query(
-          `SELECT customer_id FROM customers WHERE customer_name = ? AND organization_id = ? LIMIT 1`,
-          [args.customer_name.trim(), orgId]
-        )
-        if (!cust) {
-          const insC = await db.query(
-            `INSERT INTO customers (organization_id, customer_name, contact_phone) VALUES (?, ?, ?)`,
-            [orgId, args.customer_name.trim(), args.contact_phone?.trim() || null]
-          )
-          cust = { customer_id: Number(insC.insertId) }
-        }
-
-        const resolvedItems = []
-        let subtotal = 0
-        for (const item of args.items) {
-          const qty = Number(item.quantity)
-          if (!(qty > 0)) return { error: 'Each item quantity must be > 0.' }
-          let prod = null
-          let roll = null
-          if (item.than_id) {
-            const [t] = await db.query(
-              `SELECT than_id, product_id, selling_price, is_clearance FROM thans WHERE than_id = ? AND organization_id = ?`,
-              [item.than_id, orgId]
-            )
-            if (!t) return { error: `Than #${item.than_id} not found.` }
-            roll = t
+        const conn = await db.getConnection()
+        try {
+          await conn.beginTransaction()
+          const resolvedItems = []
+          let subtotal = 0
+          for (const item of args.items) {
+            const qty = Number(item.quantity)
+            if (!(qty > 0)) { await conn.rollback(); return { error: 'Each item quantity must be > 0.' } }
+            let prod = null
+            let roll = null
+            if (item.than_id) {
+              const [t] = await conn.query(
+                `SELECT than_id, than_code, product_id, selling_price, is_clearance, status, remaining_stock
+                 FROM thans WHERE than_id = ? AND organization_id = ? FOR UPDATE`,
+                [item.than_id, orgId]
+              )
+              if (!t) { await conn.rollback(); return { error: `Than #${item.than_id} not found.` } }
+              if (t.status !== 'available') {
+                await conn.rollback()
+                return { error: `Than "${t.than_code}" is not sellable (status: ${t.status}).` }
+              }
+              roll = t
+            }
+            const pid = item.product_id || roll?.product_id || null
+            if (pid) {
+              const [p] = await conn.query(
+                `SELECT product_id, base_price, bale_price, cut_price FROM products WHERE product_id = ? AND organization_id = ?`,
+                [pid, orgId]
+              )
+              prod = p || null
+            }
+            let unitPrice = Number(roll?.selling_price || prod?.base_price || 0)
+            if (!roll?.is_clearance && prod) {
+              if (qty < 10 && Number(prod.cut_price) > 0) unitPrice = Number(prod.cut_price)
+              else if (qty >= 50 && Number(prod.bale_price) > 0) unitPrice = Number(prod.bale_price)
+            }
+            subtotal += unitPrice * qty
+            resolvedItems.push({ product_id: pid, than_id: roll?.than_id || null, quantity: qty, unit_price_at_time: unitPrice })
           }
-          const pid = item.product_id || roll?.product_id || null
-          if (pid) {
-            const [p] = await db.query(
-              `SELECT product_id, base_price, bale_price, cut_price FROM products WHERE product_id = ? AND organization_id = ?`,
-              [pid, orgId]
-            )
-            prod = p || null
+
+          const org = await getOrgBillingConfig(conn, orgId)
+          const taxRate = Number(org.tax_rate ?? 18)
+          const estimatedGrandTotal = Math.round(subtotal * (1 + taxRate / 100) * 100) / 100
+
+          // Store pre-tax subtotal in quotations.total_amount consistently with POST /api/quotations
+          const created = await createQuotationTransactional(conn, orgId, uid, {
+            customer_name: args.customer_name,
+            contact_phone: args.contact_phone,
+            items: resolvedItems,
+          })
+
+          await conn.commit()
+          invalidatePortalCaches(orgId)
+          return {
+            success: true,
+            quotation_id: created.quotation_id,
+            quotation_number: created.quotation_number,
+            subtotal: created.total_amount,
+            tax_rate: taxRate,
+            estimated_total_with_tax: estimatedGrandTotal,
+            total_amount: created.total_amount,
+            status: 'draft',
           }
-          let unitPrice = Number(roll?.selling_price || prod?.base_price || 0)
-          if (!roll?.is_clearance && prod) {
-            if (qty < 10 && Number(prod.cut_price) > 0) unitPrice = Number(prod.cut_price)
-            else if (qty >= 50 && Number(prod.bale_price) > 0) unitPrice = Number(prod.bale_price)
-          }
-          subtotal += unitPrice * qty
-          resolvedItems.push({ product_id: pid, than_id: roll?.than_id || null, quantity: qty, unit_price: unitPrice })
+        } catch (err) {
+          await conn.rollback()
+          return { error: err.message }
+        } finally {
+          conn.release()
         }
-
-        const org = await getOrgBillingConfig(db, orgId)
-        const taxRate = Number(org.tax_rate ?? 18)
-        const grandTotal = Math.round(subtotal * (1 + taxRate / 100) * 100) / 100
-
-        const insQ = await db.query(
-          `INSERT INTO quotations (organization_id, customer_id, user_id, status, total_amount)
-           VALUES (?, ?, ?, 'draft', ?)`,
-          [orgId, cust.customer_id, uid, grandTotal]
-        )
-        const qId = Number(insQ.insertId)
-        const qNum = `KTQ-${new Date().getFullYear()}-${String(qId).padStart(6, '0')}`
-        await db.query(`UPDATE quotations SET quotation_number = ? WHERE quotation_id = ? AND organization_id = ?`, [qNum, qId, orgId])
-
-        for (const ri of resolvedItems) {
-          await db.query(
-            `INSERT INTO quotation_items (organization_id, quotation_id, product_id, than_id, quantity, unit_price_at_time)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-            [orgId, qId, ri.product_id, ri.than_id, ri.quantity, ri.unit_price]
-          )
-        }
-        return { success: true, quotation_id: qId, quotation_number: qNum, subtotal, tax_rate: taxRate, total_amount: grandTotal, status: 'draft' }
       },
     },
   ]

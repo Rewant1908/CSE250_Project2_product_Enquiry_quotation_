@@ -20,6 +20,7 @@ import {
     getOrgBillingConfig,
     recordPaymentOnInvoice,
 } from '../services/orderToCashService.js';
+import { invalidatePortalCaches } from '../services/cacheInvalidation.js';
 import { auditFromReq } from '../services/auditService.js';
 
 const router = Router();
@@ -287,6 +288,7 @@ router.post('/', checkPermission('MANAGE_INVOICES'), async (req, res) => {
         });
 
         await conn.commit();
+        invalidatePortalCaches(orgId);
         res.status(created ? 201 : 200).json({ success: true, created, invoice });
     } catch (err) {
         if (conn) await conn.rollback();
@@ -305,6 +307,7 @@ router.post('/:id/payments', checkPermission('RECORD_PAYMENT'), async (req, res)
 
         const result = await recordPaymentOnInvoice(conn, orgId, Number(req.params.id), req.body || {});
         await conn.commit();
+        invalidatePortalCaches(orgId);
         auditFromReq(req, {
             action: 'invoice.payment.record',
             resourceType: 'invoice',
@@ -415,6 +418,7 @@ router.post('/:id/credit-notes', checkPermission('MANAGE_INVOICES'), async (req,
         }
 
         await conn.commit();
+        invalidatePortalCaches(orgId);
         const [saved] = await conn.query(
             `SELECT * FROM credit_notes WHERE credit_note_id = ? AND organization_id = ?`,
             [cnId, orgId]

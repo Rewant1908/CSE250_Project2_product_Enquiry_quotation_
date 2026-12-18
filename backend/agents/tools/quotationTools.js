@@ -3,10 +3,13 @@
 
 import { getOrgId } from '../../tenantContext.js'
 import {
+  createQuotationTransactional,
   ensureOrderForQuotation,
   createInvoiceForSource,
   findRetailerForCustomer,
+  transitionQuotationStatus,
 } from '../../services/orderToCashService.js'
+import { invalidatePortalCaches } from '../../services/cacheInvalidation.js'
 
 export const quotationTools = [
   {
@@ -120,20 +123,27 @@ export const quotationTools = [
     },
     execute: async (args, db) => {
       const orgId = getOrgId(1)
-      const [existing] = await db.query(
-        'SELECT quotation_id, status FROM quotations WHERE quotation_id = ? AND organization_id = ?',
-        [args.quotation_id, orgId]
-      )
-      if (!existing) return { error: `Quotation #${args.quotation_id} not found.` }
-      await db.query(
-        'UPDATE quotations SET status = ?, updated_at = NOW() WHERE quotation_id = ? AND organization_id = ?',
-        [args.status, args.quotation_id, orgId]
-      )
-      return {
-        success: true,
-        quotation_id: args.quotation_id,
-        old_status: existing.status,
-        new_status: args.status
+      const conn = await db.getConnection()
+      try {
+        await conn.beginTransaction()
+        const tr = await transitionQuotationStatus(conn, orgId, Number(args.quotation_id), {
+          status: args.status,
+        })
+        await conn.commit()
+        invalidatePortalCaches(orgId)
+        return {
+          success: true,
+          quotation_id: args.quotation_id,
+          old_status: tr.old_status,
+          new_status: tr.status,
+          order_id: tr.order?.order_id || null,
+          order_number: tr.order?.order_number || null,
+        }
+      } catch (err) {
+        await conn.rollback()
+        return { error: err.message }
+      } finally {
+        conn.release()
       }
     }
   },
@@ -177,25 +187,30 @@ export const quotationTools = [
     },
     execute: async (args, db) => {
       const orgId = getOrgId(1)
-      const [existing] = await db.query(
-        'SELECT quotation_id, quotation_number, status, total_amount FROM quotations WHERE quotation_id = ? AND organization_id = ?',
-        [args.quotation_id, orgId]
-      )
-      if (!existing) return { error: `Quotation #${args.quotation_id} not found.` }
-      await db.query(
-        'UPDATE quotations SET status = "accepted", updated_at = NOW() WHERE quotation_id = ? AND organization_id = ?',
-        [args.quotation_id, orgId]
-      )
-      const { order } = await ensureOrderForQuotation(db, orgId, args.quotation_id, { notes: args.notes })
-      return {
-        success: true,
-        quotation_id: args.quotation_id,
-        quotation_number: existing.quotation_number,
-        old_status: existing.status,
-        new_status: 'accepted',
-        order_id: order?.order_id,
-        order_number: order?.order_number,
-        message: `Quotation #${args.quotation_id} (${existing.quotation_number}) accepted and Order ${order?.order_number} confirmed.`
+      const conn = await db.getConnection()
+      try {
+        await conn.beginTransaction()
+        const tr = await transitionQuotationStatus(conn, orgId, Number(args.quotation_id), {
+          status: 'accepted',
+          notes: args.notes,
+        })
+        await conn.commit()
+        invalidatePortalCaches(orgId)
+        return {
+          success: true,
+          quotation_id: args.quotation_id,
+          quotation_number: tr.quotation.quotation_number,
+          old_status: tr.old_status,
+          new_status: 'accepted',
+          order_id: tr.order?.order_id,
+          order_number: tr.order?.order_number,
+          message: `Quotation #${args.quotation_id} (${tr.quotation.quotation_number}) accepted and Order ${tr.order?.order_number} confirmed.`
+        }
+      } catch (err) {
+        await conn.rollback()
+        return { error: err.message }
+      } finally {
+        conn.release()
       }
     }
   },
@@ -213,23 +228,29 @@ export const quotationTools = [
     },
     execute: async (args, db) => {
       const orgId = getOrgId(1)
-      const [existing] = await db.query(
-        'SELECT quotation_id, quotation_number, status FROM quotations WHERE quotation_id = ? AND organization_id = ?',
-        [args.quotation_id, orgId]
-      )
-      if (!existing) return { error: `Quotation #${args.quotation_id} not found.` }
-      await db.query(
-        'UPDATE quotations SET status = "declined", decline_reason = ?, updated_at = NOW() WHERE quotation_id = ? AND organization_id = ?',
-        [args.reason || null, args.quotation_id, orgId]
-      )
-      return {
-        success: true,
-        quotation_id: args.quotation_id,
-        quotation_number: existing.quotation_number,
-        old_status: existing.status,
-        new_status: 'declined',
-        reason: args.reason || null,
-        message: `Quotation #${args.quotation_id} (${existing.quotation_number}) declined.`
+      const conn = await db.getConnection()
+      try {
+        await conn.beginTransaction()
+        const tr = await transitionQuotationStatus(conn, orgId, Number(args.quotation_id), {
+          status: 'declined',
+          decline_reason: args.reason || '',
+        })
+        await conn.commit()
+        invalidatePortalCaches(orgId)
+        return {
+          success: true,
+          quotation_id: args.quotation_id,
+          quotation_number: tr.quotation.quotation_number,
+          old_status: tr.old_status,
+          new_status: 'declined',
+          reason: args.reason || null,
+          message: `Quotation #${args.quotation_id} (${tr.quotation.quotation_number}) declined.`
+        }
+      } catch (err) {
+        await conn.rollback()
+        return { error: err.message }
+      } finally {
+        conn.release()
       }
     }
   },
@@ -261,62 +282,30 @@ export const quotationTools = [
     },
     execute: async (args, db) => {
       const orgId = getOrgId(1)
-      let [customer] = await db.query(
-        'SELECT customer_id FROM customers WHERE customer_name = ? AND organization_id = ?',
-        [args.customer_name.trim(), orgId]
-      )
-      let customerId
-      if (customer) {
-        customerId = customer.customer_id
-      } else {
-        const r = await db.query(
-          'INSERT INTO customers (organization_id, customer_name, contact_phone) VALUES (?, ?, ?)',
-          [orgId, args.customer_name.trim(), args.contact_phone?.trim() || null]
-        )
-        customerId = Number(r.insertId)
-      }
-
-      const totalAmount = (args.items || []).reduce(
-        (sum, i) => sum + (Number(i.quantity) * Number(i.unit_price || 0)), 0
-      )
-
-      const result = await db.query(
-        `INSERT INTO quotations (organization_id, customer_id, user_id, status, total_amount)
-         VALUES (?, ?, 1, 'draft', ?)`,
-        [orgId, customerId, totalAmount]
-      )
-      const quotationId = Number(result.insertId)
-      const year = new Date().getFullYear()
-      const quotationNumber = `KTQ-${year}-${String(quotationId).padStart(6, '0')}`
-      await db.query(
-        'UPDATE quotations SET quotation_number = ? WHERE quotation_id = ? AND organization_id = ?',
-        [quotationNumber, quotationId, orgId]
-      )
-
-      for (const item of (args.items || [])) {
-        await db.query(
-          `INSERT INTO quotation_items
-             (organization_id, quotation_id, product_id, than_id, quantity, unit_price_at_time)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            orgId,
-            quotationId,
-            item.product_id || null,
-            item.than_id || null,
-            Number(item.quantity),
-            Number(item.unit_price)
-          ]
-        )
-      }
-
-      return {
-        success: true,
-        quotation_id: quotationId,
-        quotation_number: quotationNumber,
-        customer_name: args.customer_name,
-        total_amount: totalAmount,
-        status: 'draft',
-        message: `Quotation ${quotationNumber} (ID #${quotationId}) created for ${args.customer_name} totaling ₹${totalAmount}.`
+      const conn = await db.getConnection()
+      try {
+        await conn.beginTransaction()
+        const created = await createQuotationTransactional(conn, orgId, 1, {
+          customer_name: args.customer_name,
+          contact_phone: args.contact_phone,
+          items: args.items || [],
+        })
+        await conn.commit()
+        invalidatePortalCaches(orgId)
+        return {
+          success: true,
+          quotation_id: created.quotation_id,
+          quotation_number: created.quotation_number,
+          customer_name: args.customer_name,
+          total_amount: created.total_amount,
+          status: 'draft',
+          message: `Quotation ${created.quotation_number} (ID #${created.quotation_id}) created for ${args.customer_name} totaling ₹${created.total_amount}.`
+        }
+      } catch (err) {
+        await conn.rollback()
+        return { error: err.message }
+      } finally {
+        conn.release()
       }
     }
   },

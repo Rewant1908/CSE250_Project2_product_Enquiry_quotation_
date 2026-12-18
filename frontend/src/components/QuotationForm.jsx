@@ -7,8 +7,9 @@
  *   - Dynamic Organization VAT / GST rate from `/api/dealers/cockpit/kpis`
  *   - Direct prefill from Ageing Stock clearance offers
  */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import API from '../api'
+import { useLiveSync } from '../utils/portalSync'
 
 const emptyItem = () => ({
     product_id: '',
@@ -54,7 +55,7 @@ export default function QuotationForm({ user, prefillThan, onPrefillConsumed }) 
     const [loading, setLoading]       = useState(false)
     const [preview, setPreview]       = useState(false)
 
-    useEffect(() => {
+    const loadCatalog = useCallback(() => {
         API.get('/products').then(r => setProducts(Array.isArray(r.data) ? r.data : [])).catch(() => {})
         API.get('/retailers').then(r => setRetailers(Array.isArray(r.data) ? r.data : [])).catch(() => {})
         API.get('/inventory/search', { params: { q: '' } }).then(r => setThans(Array.isArray(r.data) ? r.data : [])).catch(() => {})
@@ -67,6 +68,9 @@ export default function QuotationForm({ user, prefillThan, onPrefillConsumed }) 
             }
         }).catch(() => {})
     }, [])
+
+    useEffect(() => { loadCatalog() }, [loadCatalog])
+    useLiveSync(loadCatalog)
 
     useEffect(() => {
         if (!prefillThan) return

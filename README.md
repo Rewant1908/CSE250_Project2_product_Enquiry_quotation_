@@ -1,50 +1,55 @@
-# KT Impex — Textile-Native Multi-Tenant ERP & Quotation Platform
+# KT Impex — Textile-Native Multi-Tenant ERP, Weaving & Quotation Platform
 
-> A domain-specific, multi-tenant B2B Textile Wholesale ERP built around **Bales → Thans (Rolls) → Meterage**, dealer quotation workflows, automated stock-speed intelligence, WhatsApp Cloud API enquiry automation, and a multi-agent AI operations coordinator.
+> A domain-specific, multi-tenant **Textile Wholesale & Manufacturing ERP** built around **Yarn Lots → Warp Beams → Loom Shifts → Grey-Fabric QC → Bales → Thans (Rolls) → Meterage**, dealer quotation workflows, ACID-safe Order-to-Cash, WhatsApp Cloud API enquiry automation, and a multi-agent AI operations coordinator.
+
+📚 **Deep Documentation:** Read the full architecture, database schema, ACID design, weaving manufacturing specs, AI tools, and API references in the **[GitHub Wiki](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki)**.
 
 ---
 
 ## 1. Problem Statement
 
-B2B textile wholesalers (e.g., Birgunj, Surat, Kathmandu, and regional fabric distribution hubs) do not operate like standard discrete-goods retailers. In day-to-day textile trading:
+B2B textile wholesalers and grey-fabric mills do not operate like generic discrete-goods retailers. In real textile operations:
 
-1. **Inventory enters in Bales and leaves in Meters:** Wholesalers purchase factory **bales** (`bales`) containing multiple fabric rolls (**thans**), each with distinct fabric type, color, design, GSM, and cut length (`meter_length`). Sales and quotations happen by the meter from specific thans, leaving odd remnants and partial rolls.
-2. **Silent Capital Lockup in Dead Stock:** Without roll-level velocity tracking, slow-moving colors or prints sit unnoticed in warehouse racks for 60–90+ days while fresh capital keeps buying the wrong categories.
-3. **High-Friction Dealer Enquiries & Quoting:** Dealers message on WhatsApp asking for live rates, available meterage, and roll photos, while back-office teams manually copy prices into spreadsheets and forget to reserve or deduct stock when quotes convert.
-4. **Credit & Collection Blind Spots:** Wholesale retailers buy on mixed payment patterns (`advance`, `on_delivery`, `credit_good`, `credit_slow`, `risky`), creating receivables aging risk if sales, margins, and outstanding balances aren't tied directly to dispatch and payment records.
-5. **Generic ERPs Require Heavy Customization:** Horizontal platforms like **Odoo**, **Zoho Inventory/Books**, or **Tally** model generic SKUs and units — forcing textile businesses into expensive custom modules just to handle bale-to-than breakdown, GSM/design attributes, per-meter margin replay, and textile dealer quoting.
+1. **Inventory Enters in Yarn / Bales and Sells in Measured Rolls & Meters:** Manufacturing units consume yarn lots (`kg`/`cone`/`bag`) across warp beams and loom shifts to weave grey-fabric rolls, while wholesale traders break factory bales (`bales`) into individual cut rolls (`thans`) tracked by fabric type, color, design, shade lot, width, shrinkage, GSM, and remaining meterage.
+2. **Quality Holds & Uninspected Output Cannot Leak Into Sales:** Newly woven grey rolls or quarantined yarn lots must stay non-sellable until inspected and accepted—yet accepted grey rolls should flow seamlessly into wholesale quotations, dispatches, and tax invoices.
+3. **Cross-Portal Race Conditions Create Inventory & Financial Discrepancies:** When a dealer submits a roll quotation on the Dealer Portal at the same moment an admin records an in-store sale on the Admin Portal, naive stock updates either oversell into negative stock, silently clamp balances to `0`, or show stale cached counts.
+4. **Silent Capital Lockup in Dead Stock:** Slow-moving colors or prints sit unnoticed in warehouse racks for 60–90+ days unless velocity (`new`, `fast`, `medium`, `slow`, `dead`) is recomputed automatically on movements.
+5. **Generic ERPs Require Heavy Customization:** Horizontal platforms like **Odoo**, **Zoho Inventory/Books**, or **Tally** handle generic SKUs—forcing textile mills and traders into costly customization for bale-to-than breakdown, weaving warp/weft lot traceability, loom/beam scheduling, per-meter margin replay, and dealer quoting.
 
 ---
 
-## 2. What This Platform Solves (That Generic ERPs Don't Have Out of the Box)
+## 2. What This Platform Solves (Beyond Generic ERPs)
 
-| Capability | Generic ERPs (Odoo / Zoho / Tally) | This Textile-Native ERP |
+| Capability | Generic ERPs (Odoo / Zoho / Tally) | KT Impex Textile-Native ERP |
 |---|---|---|
-| **Bale → Than Inventory Hierarchy** | Generic units/lots requiring custom BOM or variant hacks | Native **Bale Intake → Multi-Than Breakdown** with `than_code`, `fabric_type`, `color`, `design`, `gsm`, `meter_length`, `warehouse_location`, and atomic `inventory_movements` ledger |
-| **Per-Meter Margin & Cost Replay** | Average/FIFO SKU costing loses roll-level margin variance | `cost_per_meter_at_sale` snapshot + MariaDB trigger `trg_transaction_margin_before_insert` computes true realized margin per meter & discount |
-| **Automatic Dead-Stock Velocity** | Manual slow-moving stock reports | Real-time `movement_speed` classifier (`new`, `fast`, `medium`, `slow`, `dead`) updated on stock-out by DB trigger + configurable dead-stock threshold (`app_settings`) + BullMQ recalculation |
-| **Quote-to-Stock Automation** | Multi-step manual SO → Delivery → Stock move setup | Draft → Sent → Accepted/Declined quotation lifecycle; accepting a quotation triggers `trg_quotation_accepted_stock_deduct` to deduct than meters, log `stock_out`, and record the transaction |
-| **Dealer Portal + WhatsApp Bot** | Requires third-party plugins & custom webhooks | Built-in **Dealer Cockpit** (quotations, receivables aging, pending orders, ageing stock, dispatch status) + **WhatsApp Cloud API** bot with intent parsing, photo lookup, and AI fallback |
-| **Multi-Agent AI Operations Boss** | Basic single chatbot add-ons (usually read-only) | **Coordinator Boss Agent** + domain specialists (`inventory`, `quotation`, `product`, `retailer`, `warehouse`, `sales`, `supplier`, `customer`) backed by **50 tenant-scoped action tools** via SSE streaming |
-| **Multi-Tenant SaaS Isolation** | Single-company DB or heavy multi-company config | Shared-schema `organization_id` isolation across all tables, `AsyncLocalStorage` tenant context, `t:{orgId}:` Redis key partitioning, and cross-tenant IDOR protection |
+| **Grey-Fabric Weaving Vertical** | Requires custom manufacturing add-ons | Native **Yarn Specs/Lots → Versioned Constructions → Production Orders → Warp Beams → Loom Assignments → Immutable Shift Reporting → Grey Roll Receipt & Inspection → Explainable Costing** ([Wiki](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Grey-Fabric-Weaving-ERP)) |
+| **Bale → Than Roll Hierarchy** | Generic UOM conversions | Native **Bale Intake → Multi-Than Breakdown** with `than_code`, `shade_lot`, `width_inches`, `shrinkage_pct`, `finish_type`, remnant auto-flagging, and Cut-Piece Bundles |
+| **Database + Portal ACID Guarantees** | Application-only checks prone to race conditions | `FOR UPDATE` deterministic row locking, MariaDB triggers (`trg_quotation_accepted_stock_deduct`, `trg_quotation_lifecycle_guard`), post-commit Redis invalidation, and live browser `BroadcastChannel` sync ([Wiki](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/ACID-and-Cross-Portal-Sync)) |
+| **Quality-Gated Sellable Inventory** | Single on-hand counter | Uninspected, `hold`, `rework`, and `rejected` grey rolls stay isolated from `/api/inventory/search`, `/api/quotations`, and `/api/transactions` unless org policy explicitly overrides |
+| **Per-Meter Margin & Cost Replay** | Average SKU costing loses roll variance | `cost_per_meter_at_sale` snapshot + realized margin calculation + weaving actual costing with explicit surfacing of missing cost inputs |
+| **Automatic Dead-Stock Velocity** | Manual slow-moving stock reports | Trigger-backed `movement_speed` classifier (`new`, `fast`, `medium`, `slow`, `dead`) + liquidation clearance markdowns |
+| **Dealer Portal + WhatsApp Bot** | Separate third-party add-ons | Role-isolated **Dealer Cockpit** (tiered pricing, ageing stock offers, receivables ageing, Bilty/LR tracking, read-only Tax Invoices) + **WhatsApp Cloud API** bot |
+| **Multi-Agent AI Coordinator** | Read-only single chat widgets | **Coordinator Boss** + **13 specialist domains** backed by **77 tenant-scoped tools**, confirmation-gated production mutations, and SSE streaming ([Wiki](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Multi-Agent-AI-Coordinator)) |
+| **Multi-Tenant SaaS Isolation** | Single-company DB or complex setup | Shared-schema `organization_id` across **41 tables**, `AsyncLocalStorage` tenant context, `t:{orgId}:` Redis keys, audit logs, and SaaS billing |
 
 ---
 
 ## 3. Architecture Overview
 
 ```text
-React 19 + Vite SPA (Vercel / Local)
+React 19 + Vite 8 SPA (Admin Portal + Dealer Cockpit + Weaving ERP + cross-tab BroadcastChannel sync)
         │  JWT (org_id, role) + REST + SSE
         ▼
 Express 5 API Server (Node.js ESM)
-  ├── tenantMiddleware (AsyncLocalStorage org context)
+  ├── tenantMiddleware (AsyncLocalStorage organization context)
   ├── checkPermission (RBAC: owner, admin, staff, dealer, user)
-  ├── cacheMiddleware (Redis keys partitioned by t:{orgId}:)
-  ├── AI Agent Runner (Coordinator + Specialists, Gemini / OpenAI-compatible Groq)
+  ├── cacheMiddleware (Redis partitioned by t:{orgId}: + post-commit flush)
+  ├── Domain Services (orderToCashService, weaving/*, auditService, saasBillingService)
+  ├── AI Agent Coordinator + 13 Specialists (77 tools, Gemini / OpenAI-compatible Groq)
   └── BullMQ Producer ──► Redis ──► Background Worker (backend/worker.js)
         │
         ▼
-MariaDB (19 tables + triggers, composite (organization_id, ...) unique keys)
+MariaDB (41 tables, migrations 001–013, FOR UPDATE transactions, ACID triggers & CHECK constraints)
 ```
 
 ### Technology Stack
@@ -52,120 +57,116 @@ MariaDB (19 tables + triggers, composite (organization_id, ...) unique keys)
 | Layer | Implementation |
 |---|---|
 | **Backend** | Node.js (ESM), Express 5, Zod config validation, Pino structured logging |
-| **Database** | MariaDB (`mariadb` pool), versioned migrations in `backend/migrations/` |
-| **Cache & Queues** | Redis (`ioredis` / `redis`) + BullMQ background worker (`backend/worker.js`) |
-| **Authentication & RBAC** | `bcrypt` password hashing, `jsonwebtoken` (HS256 with `org_id` & `role`), `checkPermission()` + `scopeGuard` |
-| **AI Agents** | `@google/generative-ai` (Gemini) & `openai` SDK (OpenAI / Groq compatible), SSE streaming, DB + Redis `agent_memories` |
-| **Frontend** | React 19, Vite 8, Axios, CSS (`theme.css` + `App.css`) |
-| **Messaging** | Meta WhatsApp Cloud API (`/webhooks/whatsapp`, `/api/whatsapp`) |
-| **Testing & CI** | Node built-in test runner (`node --test`), 26 suites / 117 tests, k6 load smoke script, GitHub Actions CI (`.github/workflows/ci.yml`) |
+| **Database** | MariaDB (`mariadb` pool), **41 tables**, versioned SQL & JS migrations (`001`–`013`) in `backend/migrations/` |
+| **Cache & Queues** | Redis (`ioredis` / `redis`) + BullMQ worker (`backend/worker.js`), post-commit `invalidatePortalCaches()` |
+| **Auth & RBAC** | `bcrypt`, `jsonwebtoken` (HS256 with `org_id` & `role`), granular `PERMISSION_ROLES`, `scopeGuard` |
+| **AI Agents** | `@google/generative-ai` & `openai` SDK, SSE streaming, tenant-scoped `agent_memories` |
+| **Frontend** | React 19, Vite 8, Axios, `BroadcastChannel` + `useLiveSync`, modular components (`App.css` + `theme.css`) |
+| **Messaging** | Meta WhatsApp Cloud API (`/api/whatsapp`, `/webhooks/whatsapp`) |
+| **Testing & CI** | Node test runner (`node --test`), **29 suites / 133 automated tests**, ESLint, Vite build, k6 smoke test |
 
 ---
 
-## 4. Role-Based Portals
+## 4. Role-Based Portals & Modules
 
-### Admin / Owner Portal (`role: 'owner' | 'admin'`)
-1. **Operations** (`OperationsDashboard`) — Inventory KPIs, stock cost vs. retail value, unrealized margin, category movement, retailer/supplier signals, live than search, rack-to-rack transfers, shrinkage/damage adjustments, remnant filtering, and Cut-Piece Lot Bundling.
-2. **Dead Stock** (`DeadStockAnalytics`) — 60+ day idle capital analysis, configurable dead-stock threshold, one-click clearance liquidation markdowns.
-3. **Analytics** (`AnalyticsDashboard`) — Monthly P&L, payment aging, GST/VAT Tax Register (sales/purchases/debit notes/HSN), Festival Demand Forecast, margin per supplier & retailer, best/worst performing bales.
-4. **Record Sale** (`SaleRecorder`) — Direct sale against a than with live stock validation, credit-limit guard/override, instant Tax Invoice generation, and margin calculation.
-5. **Retailers** (`RetailerManager`) — Retailer profiles, credit limits/days, GST/VAT registration, full party ledger, and Auto-FIFO lump-sum payment collection.
-6. **Suppliers** (`SupplierManager`) — Supplier & factory intelligence, Mill Purchase Orders (POs) with short-supply tracking, and Supplier Payables Ledger + mill payments.
-7. **Bale Intake** (`BaleManager`) — Register incoming factory bales linked to POs, break down into thans (`shade_lot`, `width_inches`, `shrinkage_pct`, `finish_type`, remnant auto-flag), and process Mill Bale Returns with Debit Notes.
-8. **Quotation Requests** (`QuotationHistory`) — Review dealer quotations, accept/decline, manage partial/full dispatches (Transporter, Bilty/LR, Vehicle, Bales), Tax Invoices, and Sales Return Credit Notes.
-9. **Manage Products** (`AdminProductManager`) — Master textile catalogue CRUD with `hsn_code`, `min_order_qty` (MOQ), `bale_price`, and `cut_price` tiers.
-10. **AI Agents** (`AgentChat`) — SSE-streaming Coordinator Boss Agent & domain specialists executing full Textile ERP read/write actions.
-11. **SaaS Workspace Modal** (`SaasWorkspaceModal`) — White-label org branding, currency & VAT/GST rate, custom invoice prefix, team invites & role management, monthly AI quota metering, WhatsApp tenant config, audit log viewer, full JSON data export, and Super-Admin console.
+### Admin / Owner Portal (`role: 'owner' | 'admin'` — 11 Tabs)
+1. **Operations** (`OperationsDashboard`) — Inventory KPIs, valuation & unrealized margin, live than search, rack transfers, shrinkage/damage adjustments, remnant filtering, and Cut-Piece Bundles.
+2. **Dead Stock** (`DeadStockAnalytics`) — 60+ day idle capital tracking, configurable threshold, clearance markdowns.
+3. **Analytics** (`AnalyticsDashboard`) — Monthly P&L, payment aging, GST/VAT Tax Register (sales/purchases/debit notes/HSN), Festival Demand Forecast, supplier/retailer margins.
+4. **Record Sale** (`SaleRecorder`) — Direct sale against sellable thans with row locking, credit-limit guard/override, instant Tax Invoice generation.
+5. **Retailers** (`RetailerManager`) — Party profiles, credit limits/days, ledger replay, and Auto-FIFO lump-sum payment allocation.
+6. **Suppliers** (`SupplierManager`) — Factory intelligence, Mill Purchase Orders (POs), and Supplier Payables Ledger.
+7. **Bale Intake** (`BaleManager`) — PO-linked bale receipts, multi-than breakdown, and Mill Bale Returns with Debit Notes.
+8. **Quotation Requests** (`QuotationHistory`) — Transactional quotation acceptance/decline, partial/full Bilty/LR dispatches, Tax Invoices, and Sales Return Credit Notes.
+9. **Manage Products** (`AdminProductManager`) — Catalogue CRUD with `hsn_code`, `min_order_qty`, `bale_price`, and `cut_price`.
+10. **AI Agents** (`AgentChat`) — SSE-streaming Coordinator Boss & specialists across wholesale, O2C, and weaving tools.
+11. **Weaving ERP** (`WeavingDashboard`) — Full grey-fabric weaving workspace (**Overview & Queue**, **Masters & Yarn Lots**, **Orders & Shifts**, **Warp Beams**, **Yarn Ledger & Trace**, **Grey Rolls & QC**, **Costing & Variance**; excluded from dealers).
+12. **SaaS Workspace Modal** (`SaasWorkspaceModal`) — Org branding, tax/currency config, team invitations, AI quota metering, WhatsApp credentials, audit log viewer, JSON export, and Super-Admin console.
 
-### Dealer Portal (`role: 'staff' | 'dealer' | 'user'`)
-1. **Dashboard** (`DealerDashboard`) — Personal KPIs, Credit Exposure card, quick cockpit access, and dealer AI assistant.
-2. **Register Dealer / Customer** (`CustomerForm`) — Customer onboarding with validation.
-3. **Create Quotation** (`QuotationForm`) — Specific roll (`than_id`) selector, automatic tiered pricing (`Cut-Piece <10m`, `Than Rate`, `Bale 50m+`, `Clearance`), MOQ/stock & credit checks, and dynamic org tax preview.
-4. **My Quotations** (`QuotationHistory`) — Dealer-scoped quotation, fulfillment, roll specs (`shade_lot`, `width_inches`), and read-only Tax Invoice preview.
-5. **Receivables Ageing**, **Pending Orders**, **Ageing Stock**, **Dispatch Status** — Real-time dealer cockpit with unpaid invoice ageing, Tax Invoice preview, one-click `⚡ Quote Roll`, and Bilty/LR dispatch tracking.
-
----
-
-## 5. Multi-Agent AI System
-
-- **Coordinator Runner** (`backend/agents/runner/coordinatorRunner.js`): Acts as the orchestrator with direct access to all **50 tenant-scoped tools** plus `invoke_specialist_agent` to delegate domain tasks (`inventory`, `sales`, `quotation`, `product`, `retailer`, `warehouse`, `supplier`, `customer`).
-- **Mutation & Read Capabilities**: Add/update/delete products, accept/decline/create quotations, intake bales & break down thans, adjust than stock with movement logs, create/update customers & suppliers, manage user roles/activity, and query sales/margin/dead-stock analytics.
-- **Persistent Scoped Memory**: Project/domain/user memories stored in MariaDB `agent_memories` partitioned by `organization_id` and cached in Redis.
+### Dealer Portal (`role: 'dealer' | 'user' | 'staff'`)
+1. **Dealer Cockpit** (`DealerDashboard`) — Personal KPIs, credit exposure card, auto-synced quotation overview, and scoped Dealer AI Assistant.
+2. **Create Quotation** (`QuotationForm`) — Sellable roll (`than_id`) selector with live stock validation, tiered wholesale rates (`Cut-Piece <10m`, `Than Rate`, `Bale 50m+`, `Clearance`), and dynamic org tax preview.
+3. **My Quotations** (`QuotationHistory`) — Dealer-scoped quotes, dispatch details, and Tax Invoice preview.
+4. **Cockpit Sub-Views** (`DealerReceivables`, `DealerPendingOrders`, `DealerAgeingStock`, `DealerDispatches`) — Invoice aging buckets, open quotes, one-click `⚡ Quote Roll` clearance offers, and Bilty/LR dispatch tracking.
 
 ---
 
-## 6. Database Schema & Migrations
+## 5. Grey-Fabric Weaving Vertical (Manufacturing Flow)
+
+```text
+Yarn Purchase / Opening Stock (yarn_specs + yarn_lots + 'receipt' yarn_movements)
+   └─► Fabric Construction (versioned sort, effective_date, warp/weft specs & est. ratios)
+          └─► Production Order (WPO-YYYY-XXXXXX: draft -> planned -> released -> in_progress / partially_produced -> completed)
+                 ├─► Warp Beam Tracking (weaving_beams: prepared -> assigned -> in_use -> completed)
+                 ├─► Yarn Issue / Return / Adjustment (FOR UPDATE + idempotency_key -> yarn_movements)
+                 ├─► Loom Assignment & Shift Reporting (conflict guards + immutable shifts & corrections)
+                 └─► Grey Roll Receipt & Quality Inspection (weaving_grey_rolls + weaving_roll_inspections)
+                        ├─► [accepted] ──► Synced to `thans` (stock_source='weaving_grey', status='available') + stock_in
+                        └─► [uninspected / hold / rework / rejected] ──► Isolated from sales & quotations
+```
+
+- Theoretical yarn requirements (`planned_warp_qty`, `planned_weft_qty`) are explicitly separated as **`[ESTIMATE]`** from posted **`[ACTUAL]`** yarn issues, shift production, grey roll receipts, and recorded labor/overhead costs.
+- Tenants can configure `weaving_sell_uninspected` and `weaving_allow_concurrent_beam` under **Overview & Queue** (`WEAVING_APPROVE_EXCEPTION`).
+
+---
+
+## 6. Database Schema & Migrations (`001`–`013`)
 
 Managed via `backend/migrations/runner.js`:
-- `001_baseline.sql` — Core tables (`users`, `suppliers`, `customers`, `retailers`, `products`, `bales`, `thans`, `quotations`, `quotation_items`, `transactions`, `inventory_movements`, `orders`, `dispatches`, `invoices`, `payments`, `app_settings`, `password_resets`, `retailer_embeddings`) and triggers (`trg_transaction_margin_before_insert`, `trg_update_movement_speed_after_stock_out`, `trg_quotation_accepted_stock_deduct`).
-- `002_agent_memories.sql` & `003_import_memory_files.js` — Stateless database persistence for AI agent memories.
-- `004_multitenancy.js` — `organizations` and `organization_members` tables, `organization_id` across all business tables, composite tenant-scoped unique indexes, and tenant-aware triggers.
-- `005_erp_order_to_cash.js` — Order-to-Cash tables/columns (`orders`, `dispatches`, `invoices`, `payments`, retailer `credit_limit`, `credit_days`, `gst_vat_number`).
-- `006_erp_textile_rolls.js` — Product tiers (`hsn_code`, `min_order_qty`, `bale_price`, `cut_price`) and roll specs (`shade_lot`, `width_inches`, `shrinkage_pct`, `finish_type`, `is_remnant`).
-- `007_erp_procurement_analytics.js` — `purchase_orders`, bale short-supply & mill return debit notes, clearance markdown flags.
-- `008_erp_batch4_returns_bundles_payables.js` — `credit_notes`, partial dispatch legs, `cut_piece_bundles`, and `supplier_payments`.
-- `009_saas_layer.js` — Org plans, `invoice_prefix`, branding (`logo_url`), monthly AI quota metering, and `organization_invitations`.
-- `010_scale_audit_whatsapp.js` — `audit_logs` table and per-tenant WhatsApp Cloud API credentials on `organizations`.
+- `001_baseline` – `003_import_memory_files`: Core wholesale/O2C tables, triggers, and DB-backed `agent_memories`.
+- `004_multitenancy`: `organizations`, `organization_members`, `organization_id` scoping, and tenant composite indexes.
+- `005_erp_order_to_cash` – `008_erp_batch4_returns_bundles_payables`: O2C fulfillment (`orders`, `dispatches`, `invoices`, `payments`), textile roll attributes (`shade_lot`, `width_inches`, `shrinkage_pct`, `finish_type`, `is_remnant`), POs, `credit_notes`, `cut_piece_bundles`, `supplier_payments`.
+- `009_saas_layer` – `011_saas_billing`: SaaS plans, team invites, AI quota metering, `audit_logs`, per-tenant WhatsApp Cloud API config, SaaS billing/Khalti checkout.
+- `012_weaving_vertical`: Complete grey-fabric weaving schema (12 tables + `thans.stock_source` & `thans.weaving_roll_id`).
+- `013_acid_constraints`: Hardened DB triggers enforcing quotation stock availability (`SIGNAL SQLSTATE '45000'`) and immutable quotation lifecycle rules.
 
 ---
 
-## 7. Key API Endpoints
+## 7. Quick Start & Verification
 
-| Domain | Endpoints |
-|---|---|
-| **Auth & SaaS Onboarding** | `POST /api/auth/register-org`, `POST /api/auth/accept-invite`, `POST /api/auth/switch-org`, `POST /api/auth/login`, `POST /api/auth/signup` |
-| **SaaS Workspace** | `GET/PUT /api/saas/organization`, `GET/POST/PATCH/DELETE /api/saas/members` & `invitations`, `GET /api/saas/my-orgs`, `GET /api/saas/audit-logs`, `GET /api/saas/export`, `/api/saas/super/organizations` |
-| **Products** | `GET/POST /api/products`, `GET/PUT/DELETE /api/products/:id` |
-| **Suppliers & POs** | `GET/POST/PUT/DELETE /api/suppliers`, `GET/POST/PATCH /api/suppliers/purchase-orders`, `GET /api/suppliers/:id/ledger`, `POST /api/suppliers/:id/payments` |
-| **Bales & Thans** | `GET/POST /api/bales`, `POST /api/bales/:id/thans`, `POST /api/bales/:id/return`, `POST /api/operations/thans/:id/transfer`, `adjust`, `clearance`, `GET/POST /api/operations/bundles` |
-| **Orders, Dispatches & Invoices** | `GET /api/orders`, `PATCH /api/orders/:id/status`, `POST /api/orders/:id/dispatch`, `GET/POST /api/invoices`, `POST /api/invoices/:id/payments`, `GET/POST /api/invoices/credit-notes` |
-| **Sales & Retailers** | `GET/POST /api/transactions`, `GET/POST/PUT /api/retailers`, `GET /api/retailers/:id/ledger`, `POST /api/retailers/:id/payments` |
-| **Quotations** | `GET/POST /api/quotations`, `GET /api/quotations/:id`, `PATCH /api/quotations/:id/status` |
-| **Dealer Cockpit** | `GET /api/dealers/cockpit/kpis`, `receivables`, `pending-orders`, `ageing-stock`, `dispatches`, `invoices/:invoiceId` |
-| **Analytics & Settings** | `GET /api/analytics/*` (`tax-register`, `festival-forecast`, margins), `GET/PUT /api/admin/settings` |
-| **AI Agents & WhatsApp** | `POST /api/agents/chat` (SSE), `POST /api/agents/user-chat` (SSE), `GET/POST /api/whatsapp/webhook`, `GET /health`, `GET /ready` |
-
----
-
-## 8. Installation, Setup & Verification
-
-### 1. Install Dependencies
+### 1. Install Dependencies & Configure Environment
 ```bash
 npm install
 cd frontend && npm install && cd ..
-```
-
-### 2. Configure Environment
-```bash
 cp backend/.env.example backend/.env
-# Fill in DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, JWT_SECRET (>=32 chars), REDIS_URL,
-# and either GEMINI_API_KEY (AGENT_PROVIDER=gemini) or OPENAI_API_KEY + OPENAI_BASE_URL (AGENT_PROVIDER=openai)
+# Configure MariaDB credentials, JWT_SECRET (>=32 chars), REDIS_URL,
+# and GEMINI_API_KEY (AGENT_PROVIDER=gemini) or OPENAI_API_KEY + OPENAI_BASE_URL (AGENT_PROVIDER=openai)
 ```
 
-### 3. Run Database Migrations & Optional Seed
+### 2. Migrate Database & Optional Seed Data
 ```bash
 npm run migrate
 npm run migrate:status
-# Optional sample dataset (check passwords before production use):
+# Optional sample dataset (local/dev only — rotate credentials immediately elsewhere):
 mariadb -u <user> -p <db_name> < database/seed.sql
 ```
-> **Seed Accounts (`database/seed.sql`):** `admin` (`ktimpex123`) and `dealer` (`dealer123`). Change default credentials immediately in any non-local environment.
 
-### 4. Run Services
+### 3. Start Backend & Frontend
 ```bash
-# Backend API (port 5000)
-npm start        # or `npm run dev` for watch mode
-
-# Optional standalone BullMQ worker (if RUN_WORKER_IN_PROCESS=false)
-npm run worker
-
-# Frontend (port 5173)
-cd frontend && npm run dev
+npm start                     # Backend API on http://localhost:5000
+cd frontend && npm run dev    # Frontend SPA on http://localhost:5173
 ```
 
-### 5. Run Automated Tests, Backups & Load Smoke Tests
+### 4. Run Automated Tests & Checks
 ```bash
-npm test                                  # Runs 26 suites (117 tests)
+npm test                                  # 29 suites / 133 tests (Node test runner)
+cd frontend && npm run build              # Vite production bundle check
 npm run backup                            # Compressed MariaDB backup to backups/
-k6 run tests/load/k6-erp-smoke.js         # Load test smoke verification
+k6 run tests/load/k6-erp-smoke.js         # Load test smoke script
 ```
+
+---
+
+## 8. GitHub Wiki Index
+
+In-depth documentation lives in the **[GitHub Wiki](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki)**:
+- **[Home](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki)** — System map & module navigation
+- **[Grey-Fabric Weaving ERP](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Grey-Fabric-Weaving-ERP)** — Masters, production queue, beams, loom shifts, roll QC, costing & variance
+- **[ACID & Cross-Portal Sync](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/ACID-and-Cross-Portal-Sync)** — Lock ordering, MariaDB triggers, cache invalidation, `BroadcastChannel` sync
+- **[Database Architecture](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Database)** — All 41 tables, migrations `001`–`013`, constraints & indexes
+- **[Order-to-Cash & Procurement](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Order-to-Cash-and-Procurement)** — POs, Bale->Than breakdown, bundles, Bilty dispatch, Tax Invoices, FIFO collections & Credit Notes
+- **[Multi-Agent AI Coordinator](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Multi-Agent-AI-Coordinator)** — 13 specialists, 77 tools, confirmation gates, SSE runner & memory
+- **[Multi-Tenant SaaS & Security](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Security)** — RBAC permissions, `organization_id` isolation, SaaS billing, audit logs & WhatsApp Cloud API
+- **[Node.js API & Architecture](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Node-JS)** — Route reference, domain services & error conventions
+- **[Frontend React & Vite](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Frontend-%E2%80%94-React-&-Vite)** — Component architecture, portal routing & state synchronization
+- **[Installation & Operations](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Installation)** — Setup, migrations, Redis/BullMQ worker & troubleshooting

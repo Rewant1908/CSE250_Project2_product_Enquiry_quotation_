@@ -11,6 +11,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import API from '../api'
+import { useLiveSync } from '../utils/portalSync'
 import DealerReceivables   from './DealerReceivables'
 import DealerPendingOrders from './DealerPendingOrders'
 import DealerAgeingStock   from './DealerAgeingStock'
@@ -143,6 +144,7 @@ export default function DealerDashboard({ user, onQuoteThan }) {
     }, [])
 
     useEffect(() => { load() }, [load])
+    useLiveSync(load)
 
     // ── derived stats ──────────────────────────────────────────────────
     const total    = quotations.length

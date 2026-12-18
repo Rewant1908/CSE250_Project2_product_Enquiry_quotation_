@@ -15,7 +15,7 @@ import { runWithTenant } from '../tenantContext.js';
 
 const JWT_SECRET = config.auth.jwtSecret;
 
-const PERMISSION_ROLES = {
+export const PERMISSION_ROLES = {
     // Operations / analytics
     VIEW_OPERATIONS:          ['owner', 'admin'],
     VIEW_ANALYTICS:           ['owner', 'admin'],
@@ -51,6 +51,16 @@ const PERMISSION_ROLES = {
     MANAGE_ORDERS:            ['owner', 'admin'],
     MANAGE_INVOICES:          ['owner', 'admin'],
     RECORD_PAYMENT:           ['owner', 'admin'],
+
+    // Grey-Fabric Weaving Vertical (internal manufacturing roles only)
+    WEAVING_VIEW:              ['owner', 'admin', 'staff'],
+    WEAVING_MASTER_MANAGE:     ['owner', 'admin'],
+    WEAVING_PLAN_ORDER:        ['owner', 'admin', 'staff'],
+    WEAVING_ISSUE_MATERIAL:    ['owner', 'admin', 'staff'],
+    WEAVING_REPORT_PRODUCTION: ['owner', 'admin', 'staff'],
+    WEAVING_RECEIVE_ROLL:      ['owner', 'admin', 'staff'],
+    WEAVING_INSPECT_QUALITY:   ['owner', 'admin', 'staff'],
+    WEAVING_APPROVE_EXCEPTION: ['owner', 'admin'],
 
     // AI agents
     USE_AGENTS:               ['owner', 'admin'],

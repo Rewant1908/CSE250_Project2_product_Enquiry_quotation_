@@ -42,12 +42,13 @@ const AGENT_PROMPT_FILES = Object.freeze({
   pricing: resolve(__dirname, '../agents/pricing.agent.md'),
   sales: resolve(__dirname, '../agents/sales.agent.md'),
   'quotation-summary': resolve(__dirname, '../agents/quotation-summary.agent.md'),
+  weaving: resolve(__dirname, '../agents/weaving.agent.md'),
 })
 
 const VALID_AGENTS = [
   'inventory', 'retailer', 'procurement', 'warehouse',
   'pricing', 'sales', 'coordinator', 'quotation-summary',
-  'quotation', 'product',
+  'quotation', 'product', 'weaving',
 ]
 
 // ─────────────────────────────────────────────────────────────────────────────

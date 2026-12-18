@@ -28,7 +28,13 @@ import logger from '../logger.js';
 import { sendQuotationNotification } from '../services/whatsappService.js';
 import { enqueue, QUEUES, JOBS } from '../queue/index.js';
 import { getOrgId } from '../tenantContext.js';
-import { ensureOrderForQuotation } from '../services/orderToCashService.js';
+import {
+    createQuotationTransactional,
+    ensureOrderForQuotation,
+    HttpError,
+    transitionQuotationStatus,
+} from '../services/orderToCashService.js';
+import { invalidatePortalCaches } from '../services/cacheInvalidation.js';
 import { auditFromReq } from '../services/auditService.js';
 
 const router = Router();
@@ -245,59 +251,15 @@ router.post('/', checkPermission('CREATE_QUOTATION'), async (req, res) => {
         conn = await pool.getConnection();
         await conn.beginTransaction();
 
-        // Upsert customer within tenant
-        let [customer] = await conn.query(
-            'SELECT customer_id FROM customers WHERE customer_name = ? AND organization_id = ?',
-            [customer_name.trim(), orgId]
+        const { quotation_id, quotation_number, total_amount } = await createQuotationTransactional(
+            conn,
+            orgId,
+            req.user.user_id,
+            { customer_name, contact_phone, items }
         );
-        let customer_id;
-        if (customer) {
-            customer_id = customer.customer_id;
-        } else {
-            const r = await conn.query(
-                'INSERT INTO customers (organization_id, customer_name, contact_phone) VALUES (?, ?, ?)',
-                [orgId, customer_name.trim(), contact_phone?.trim() || null]
-            );
-            customer_id = Number(r.insertId);
-        }
-
-        const total_amount = items.reduce(
-            (sum, i) => sum + (Number(i.quantity) * Number(i.unit_price_at_time || i.unit_price || 0)), 0
-        );
-
-        // Insert with status 'draft' (lifecycle start per sales.MEMORY.md)
-        const result = await conn.query(
-            `INSERT INTO quotations (organization_id, customer_id, user_id, status, total_amount)
-             VALUES (?, ?, ?, 'draft', ?)`,
-            [orgId, customer_id, req.user.user_id, total_amount]
-        );
-        const quotation_id = Number(result.insertId);
-
-        // Generate quotation_number: KTQ-YYYY-000001
-        const year = new Date().getFullYear();
-        const quotation_number = `KTQ-${year}-${String(quotation_id).padStart(6, '0')}`;
-        await conn.query(
-            'UPDATE quotations SET quotation_number = ? WHERE quotation_id = ? AND organization_id = ?',
-            [quotation_number, quotation_id, orgId]
-        );
-
-        for (const item of items) {
-            await conn.query(
-                `INSERT INTO quotation_items
-                    (organization_id, quotation_id, product_id, than_id, quantity, unit_price_at_time)
-                 VALUES (?, ?, ?, ?, ?, ?)`,
-                [
-                    orgId,
-                    quotation_id,
-                    item.product_id || null,
-                    item.than_id    || null,
-                    Number(item.quantity),
-                    Number(item.unit_price_at_time || item.unit_price || 0)
-                ]
-            );
-        }
 
         await conn.commit();
+        invalidatePortalCaches(orgId);
 
         // ── WhatsApp: notify customer that a quotation has been created ──────
         // Fires after commit so HTTP response is never delayed by WhatsApp API.
@@ -325,8 +287,9 @@ router.post('/', checkPermission('CREATE_QUOTATION'), async (req, res) => {
         res.status(201).json({ success: true, quotation_id, quotation_number });
     } catch (err) {
         if (conn) await conn.rollback();
-        logger.error({ err }, '[quotations] POST /');
-        res.status(500).json({ success: false, error: err.message });
+        const code = err instanceof HttpError ? err.statusCode : (err.sqlState === '45000' ? 409 : 500);
+        if (code >= 500) logger.error({ err }, '[quotations] POST /');
+        res.status(code).json({ success: false, error: err.message, ...(err.code ? { code: err.code } : {}) });
     } finally { if (conn) conn.release(); }
 });
 
@@ -346,27 +309,24 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
     try {
         const orgId = currentOrgId(req);
         conn = await pool.getConnection();
-        const updateResult = await conn.query(
-            `UPDATE quotations SET status = ?, decline_reason = ?, updated_at = NOW()
-             WHERE quotation_id = ? AND organization_id = ?`,
-            [status, decline_reason, req.params.id, orgId]
-        );
-        if (Number(updateResult.affectedRows) === 0) {
-            return res.status(404).json({ error: 'Quotation not found or access denied' });
-        }
+        await conn.beginTransaction();
+
+        const transition = await transitionQuotationStatus(conn, orgId, Number(req.params.id), {
+            status,
+            decline_reason,
+        });
+
+        await conn.commit();
+        invalidatePortalCaches(orgId);
 
         auditFromReq(req, {
             action: `quotation.status.${status}`,
             resourceType: 'quotation',
             resourceId: req.params.id,
-            details: { status, decline_reason },
+            details: { status, decline_reason, idempotent: transition.idempotent },
         });
 
-        let createdOrder = null;
-        if (status === 'accepted') {
-            const { order } = await ensureOrderForQuotation(conn, orgId, Number(req.params.id));
-            createdOrder = order;
-        }
+        const createdOrder = transition.order;
 
         if (status === 'sent' || status === 'accepted') {
             const [row] = await conn.query(
@@ -412,10 +372,12 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
             }
         }
 
-        res.json({ success: true, status, order: createdOrder });
+        res.json({ success: true, status, order: createdOrder, idempotent: Boolean(transition.idempotent) });
     } catch (err) {
-        logger.error({ err }, '[quotations] PATCH /:id/status');
-        res.status(500).json({ success: false, error: err.message });
+        if (conn) await conn.rollback();
+        const code = err instanceof HttpError ? err.statusCode : (err.sqlState === '45000' ? 409 : 500);
+        if (code >= 500) logger.error({ err }, '[quotations] PATCH /:id/status');
+        res.status(code).json({ success: false, error: err.message, ...(err.code ? { code: err.code } : {}) });
     } finally { if (conn) conn.release(); }
 });
 

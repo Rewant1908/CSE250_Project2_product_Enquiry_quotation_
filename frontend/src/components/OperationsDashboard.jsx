@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import API from '../api'
+import { useLiveSync } from '../utils/portalSync'
 
 const money  = (v) => `NPR ${Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2, minimumFractionDigits: 2 })}`
 const meters = (v) => `${Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })} m`
@@ -92,6 +93,8 @@ export default function OperationsDashboard({ user }) {
             setSearching(false)
         }
     }, [query, maxPrice, remnantsOnly, authHeader])
+
+    useLiveSync(loadDashboard)
 
     const toggleThanSelect = (id) => {
         setSelectedThanIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])

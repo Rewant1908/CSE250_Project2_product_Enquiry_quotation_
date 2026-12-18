@@ -84,7 +84,8 @@ export async function checkRetailerCredit(conn, orgId, retailerId, additionalAmo
          FROM retailers
          WHERE retailer_id = ? AND organization_id = ?
            AND (is_deleted = 0 OR is_deleted IS NULL)
-         LIMIT 1`,
+         LIMIT 1
+         FOR UPDATE`,
         [retailerId, orgId]
     );
     if (!retailer) {
@@ -393,3 +394,223 @@ export async function recordPaymentOnInvoice(conn, orgId, invoiceId, {
         invoice_status: newStatus,
     };
 }
+
+export class HttpError extends Error {
+    constructor(message, statusCode = 400, code = null) {
+        super(message);
+        this.name = 'HttpError';
+        this.statusCode = statusCode;
+        this.code = code;
+    }
+}
+
+/**
+ * Lock all referenced `thans` rows in deterministic ascending ID order (deadlock-free)
+ * and verify aggregated requested quantities against live `status = 'available'` stock.
+ */
+export async function assertAndLockThanQuantities(conn, orgId, items = []) {
+    const qtyByThan = new Map();
+    for (const item of items) {
+        if (!item?.than_id) continue;
+        const tid = Number(item.than_id);
+        const qty = Number(item.quantity || 0);
+        if (!(qty > 0)) {
+            throw new HttpError('Item quantity must be greater than 0', 400, 'INVALID_QUANTITY');
+        }
+        qtyByThan.set(tid, Math.round(((qtyByThan.get(tid) || 0) + qty) * 100) / 100);
+    }
+    if (qtyByThan.size === 0) return new Map();
+
+    const sortedIds = [...qtyByThan.keys()].sort((a, b) => a - b);
+    const placeholders = sortedIds.map(() => '?').join(',');
+    const rows = await conn.query(
+        `SELECT than_id, than_code, product_id, status, remaining_stock, cost_per_meter, selling_price, warehouse_location
+         FROM thans
+         WHERE organization_id = ? AND than_id IN (${placeholders})
+         ORDER BY than_id ASC
+         FOR UPDATE`,
+        [orgId, ...sortedIds]
+    );
+    const byId = new Map(rows.map((r) => [Number(r.than_id), r]));
+
+    for (const tid of sortedIds) {
+        const than = byId.get(tid);
+        if (!than) {
+            throw new HttpError(`Roll/Than #${tid} not found`, 404, 'THAN_NOT_FOUND');
+        }
+        if (than.status !== 'available') {
+            throw new HttpError(
+                `Roll "${than.than_code}" is not sellable (status: ${than.status})`,
+                409,
+                'THAN_NOT_AVAILABLE'
+            );
+        }
+        const needed = qtyByThan.get(tid);
+        const available = Number(than.remaining_stock || 0);
+        if (available + 1e-6 < needed) {
+            throw new HttpError(
+                `Insufficient stock on roll "${than.than_code}": available ${available}m, requested ${needed}m`,
+                409,
+                'INSUFFICIENT_STOCK'
+            );
+        }
+    }
+    return byId;
+}
+
+/**
+ * Create a draft quotation + quotation_items atomically inside an existing transaction.
+ * Always stores pre-tax subtotal in quotations.total_amount so invoice tax calculation never double-taxes.
+ */
+export async function createQuotationTransactional(conn, orgId, userId, { customer_name, contact_phone, items = [] }) {
+    if (!customer_name?.trim()) throw new HttpError('customer_name is required', 400);
+    if (!Array.isArray(items) || items.length === 0) throw new HttpError('At least one item is required', 400);
+
+    for (const item of items) {
+        if (!(Number(item.quantity) > 0)) {
+            throw new HttpError('Each item quantity must be greater than 0', 400, 'INVALID_QUANTITY');
+        }
+    }
+
+    await assertAndLockThanQuantities(conn, orgId, items);
+
+    let [customer] = await conn.query(
+        'SELECT customer_id FROM customers WHERE customer_name = ? AND organization_id = ? LIMIT 1',
+        [customer_name.trim(), orgId]
+    );
+    let customer_id;
+    if (customer) {
+        customer_id = customer.customer_id;
+    } else {
+        const r = await conn.query(
+            'INSERT INTO customers (organization_id, customer_name, contact_phone) VALUES (?, ?, ?)',
+            [orgId, customer_name.trim(), contact_phone?.trim() || null]
+        );
+        customer_id = Number(r.insertId);
+    }
+
+    const total_amount = Math.round(
+        items.reduce((sum, i) => sum + Number(i.quantity) * Number(i.unit_price_at_time ?? i.unit_price ?? 0), 0) * 100
+    ) / 100;
+
+    const result = await conn.query(
+        `INSERT INTO quotations (organization_id, customer_id, user_id, status, total_amount)
+         VALUES (?, ?, ?, 'draft', ?)`,
+        [orgId, customer_id, userId || null, total_amount]
+    );
+    const quotation_id = Number(result.insertId);
+
+    const year = new Date().getFullYear();
+    const quotation_number = `KTQ-${year}-${String(quotation_id).padStart(6, '0')}`;
+    await conn.query(
+        'UPDATE quotations SET quotation_number = ? WHERE quotation_id = ? AND organization_id = ?',
+        [quotation_number, quotation_id, orgId]
+    );
+
+    for (const item of items) {
+        await conn.query(
+            `INSERT INTO quotation_items
+                (organization_id, quotation_id, product_id, than_id, quantity, unit_price_at_time)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [
+                orgId,
+                quotation_id,
+                item.product_id || null,
+                item.than_id || null,
+                Number(item.quantity),
+                Number(item.unit_price_at_time ?? item.unit_price ?? 0),
+            ]
+        );
+    }
+
+    return { quotation_id, quotation_number, customer_id, total_amount };
+}
+
+const VALID_QUOTATION_STATUSES = ['draft', 'sent', 'accepted', 'declined'];
+
+/**
+ * Atomically transition a quotation status inside an active transaction:
+ * - Locks the quotation row (FOR UPDATE)
+ * - Enforces lifecycle state invariants (accepted is terminal; declined cannot jump to accepted)
+ * - Locks and verifies aggregated stock across all quotation_items before accepting
+ * - Calls ensureOrderForQuotation inside the exact same transaction
+ */
+export async function transitionQuotationStatus(conn, orgId, quotationId, { status, decline_reason = '', notes = null }) {
+    const normalized = status === 'pending' ? 'draft' : String(status || '').trim().toLowerCase();
+    if (!VALID_QUOTATION_STATUSES.includes(normalized)) {
+        throw new HttpError(
+            `status must be one of: ${VALID_QUOTATION_STATUSES.join(', ')} (or 'pending' as alias for 'draft')`,
+            400
+        );
+    }
+
+    const [existing] = await conn.query(
+        `SELECT quotation_id, quotation_number, customer_id, user_id, status, total_amount
+         FROM quotations
+         WHERE quotation_id = ? AND organization_id = ?
+         FOR UPDATE`,
+        [quotationId, orgId]
+    );
+    if (!existing) {
+        throw new HttpError('Quotation not found or access denied', 404, 'QUOTATION_NOT_FOUND');
+    }
+
+    const currentStatus = existing.status === 'pending' ? 'draft' : existing.status;
+
+    if (currentStatus === 'accepted' && normalized !== 'accepted') {
+        throw new HttpError(
+            'Accepted quotation cannot be reverted; issue a credit note or return instead',
+            409,
+            'QUOTATION_ALREADY_ACCEPTED'
+        );
+    }
+    if (currentStatus === 'declined' && normalized === 'accepted') {
+        throw new HttpError(
+            'Declined quotation cannot be accepted directly',
+            409,
+            'QUOTATION_DECLINED'
+        );
+    }
+
+    if (currentStatus === 'accepted' && normalized === 'accepted') {
+        const { order } = await ensureOrderForQuotation(conn, orgId, Number(quotationId), { notes });
+        return {
+            quotation: existing,
+            old_status: currentStatus,
+            status: 'accepted',
+            order,
+            idempotent: true,
+        };
+    }
+
+    if (normalized === 'accepted') {
+        const items = await conn.query(
+            `SELECT item_id, product_id, than_id, quantity, unit_price_at_time
+             FROM quotation_items
+             WHERE quotation_id = ? AND organization_id = ?`,
+            [quotationId, orgId]
+        );
+        await assertAndLockThanQuantities(conn, orgId, items);
+    }
+
+    await conn.query(
+        `UPDATE quotations SET status = ?, decline_reason = ?, updated_at = NOW()
+         WHERE quotation_id = ? AND organization_id = ?`,
+        [normalized, decline_reason || '', quotationId, orgId]
+    );
+
+    let createdOrder = null;
+    if (normalized === 'accepted') {
+        const { order } = await ensureOrderForQuotation(conn, orgId, Number(quotationId), { notes });
+        createdOrder = order;
+    }
+
+    return {
+        quotation: existing,
+        old_status: currentStatus,
+        status: normalized,
+        order: createdOrder,
+        idempotent: false,
+    };
+}
+

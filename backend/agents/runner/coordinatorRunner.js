@@ -16,11 +16,11 @@ const __dirname  = dirname(__filename)
 function buildInvokeSpecialistTool(db, emit) {
   return {
     name: 'invoke_specialist_agent',
-    description: 'Delegate a domain sub-task to a specialist agent. Specialists: inventory, sales, quotation, product, retailer, warehouse, supplier, procurement, pricing, transaction, customer.',
+    description: 'Delegate a domain sub-task to a specialist agent. Specialists: inventory, sales, quotation, product, retailer, warehouse, supplier, procurement, pricing, transaction, customer, weaving.',
     parameters: {
       type: 'object',
       properties: {
-        specialist: { type: 'string', enum: ['inventory','sales','quotation','product','retailer','warehouse','supplier','procurement','pricing','transaction','customer'] },
+        specialist: { type: 'string', enum: ['inventory','sales','quotation','product','retailer','warehouse','supplier','procurement','pricing','transaction','customer','weaving'] },
         task:       { type: 'string', description: 'Exact task for the specialist.' }
       },
       required: ['specialist', 'task']
@@ -58,6 +58,7 @@ You have tools to READ data and PERFORM ACTIONS across the full Textile-Native E
 - INVOICES & LEDGER: generate_tax_invoice, list_invoices, get_invoice_detail, collect_invoice_payment, record_retailer_lumpsum_payment (Auto-FIFO), get_retailer_ledger.
 - INVENTORY & ROLL MECHANICS: search_product_stock, search_thans_by_shade_or_width, transfer_than_location, adjust_than_stock (shrinkage/damage/remnant), apply_clearance_markdown, get_low_stock_items, get_dead_stock_items.
 - PROCUREMENT & MILL RETURNS: list_suppliers, create_supplier, list_purchase_orders, create_purchase_order, create_bale (with PO link), breakdown_bale_into_thans (shade_lot, width, shrinkage, finish, remnant, short_meters), process_mill_bale_return (Debit Note), list_bale_returns, get_warehouse_summary.
+- GREY-FABRIC WEAVING (INTERNAL): get_weaving_production_status, get_weaving_yarn_shortages, get_weaving_loom_schedule, get_weaving_wip_and_quality_summary, create_weaving_production_draft, release_weaving_production_order (requires user confirmation), issue_yarn_to_weaving_order (requires user confirmation). Always distinguish [ACTUAL] vs [ESTIMATE] and cite lot/order/roll/loom codes.
 - CUSTOMERS, RETAILERS & USERS: create_customer, update_customer, list_customers, list_retailers, get_retailer_detail, list_users, update_user_role.
 - TAX & FESTIVAL ANALYTICS: get_sales_summary, get_margin_analysis, get_tax_register_summary (GST/VAT + HSN), get_festival_demand_forecast.
 

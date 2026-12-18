@@ -16,6 +16,7 @@ import {
     createInvoiceForSource,
     getOrgBillingConfig,
 } from '../services/orderToCashService.js';
+import { invalidatePortalCaches } from '../services/cacheInvalidation.js';
 
 const router = express.Router();
 
@@ -141,12 +142,19 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
 
         // Phase 5 fix #4: fetch product_id from thans so it is never NULL in transactions
         const [than] = await conn.query(
-            `SELECT than_id, remaining_stock, cost_per_meter,
+            `SELECT than_id, remaining_stock, cost_per_meter, status,
                     warehouse_location, product_id
-             FROM thans WHERE than_id = ? AND organization_id = ?`,
+             FROM thans WHERE than_id = ? AND organization_id = ?
+             FOR UPDATE`,
             [than_id, orgId]
         );
         if (!than) { await conn.rollback(); return res.status(404).json({ error: 'Than not found' }); }
+        if (than.status !== 'available') {
+            await conn.rollback();
+            return res.status(409).json({
+                error: `Than is not sellable (current status: ${than.status})`,
+            });
+        }
         if (Number(than.remaining_stock) < Number(quantity)) {
             await conn.rollback();
             return res.status(400).json({
@@ -207,8 +215,12 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
         const transactionId = Number(result.insertId);
 
         await conn.query(
-            'UPDATE thans SET remaining_stock = remaining_stock - ? WHERE than_id = ? AND organization_id = ?',
-            [Number(quantity), than_id, orgId]
+            `UPDATE thans
+             SET status = CASE WHEN (remaining_stock - ?) <= 0 THEN 'sold_out' ELSE status END,
+                 remaining_stock = remaining_stock - ?,
+                 updated_at = NOW()
+             WHERE than_id = ? AND organization_id = ?`,
+            [Number(quantity), Number(quantity), than_id, orgId]
         );
 
         await conn.query(
@@ -252,6 +264,7 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), async (req, res) => {
         }
 
         await conn.commit();
+        invalidatePortalCaches(orgId);
         del(`t:${orgId}:dashboard`).catch(() => {});
         del('dashboard').catch(() => {});
 

@@ -6,6 +6,7 @@
  */
 import React, { useCallback, useEffect, useState } from 'react'
 import API from '../api'
+import { useLiveSync } from '../utils/portalSync'
 import TaxInvoiceModal from './TaxInvoiceModal'
 
 const STATUS_COLORS = {
@@ -103,6 +104,7 @@ export default function QuotationHistory({ user }) {
     }, [user.user_id])
 
     useEffect(() => { load() }, [load])
+    useLiveSync(load)
 
     const viewDetail = async (id) => {
         if (selected === id) { setSelected(null); setDetail(null); return }

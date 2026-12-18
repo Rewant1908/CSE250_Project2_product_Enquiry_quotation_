@@ -313,6 +313,7 @@ router.get('/cockpit/ageing-stock', checkPermission('VIEW_QUOTATIONS'), async (r
             LEFT JOIN inventory_movements im ON im.than_id = t.than_id AND im.organization_id = t.organization_id
             WHERE t.remaining_stock > 0
               AND t.organization_id = ?
+              AND t.status = 'available'
               AND (t.movement_speed IN ('slow', 'dead') OR t.is_clearance = 1)
             GROUP BY
               t.than_id, t.than_code, t.product_id, t.fabric_type, t.color, t.design,

@@ -18,6 +18,7 @@ import { checkPermission } from '../middleware/checkPermission.js';
 import logger from '../logger.js';
 import { getOrgId } from '../tenantContext.js';
 import { recordPaymentOnInvoice } from '../services/orderToCashService.js';
+import { invalidatePortalCaches } from '../services/cacheInvalidation.js';
 
 const router = Router();
 
@@ -223,6 +224,7 @@ router.post('/:id/payments', checkPermission('RECORD_PAYMENT'), async (req, res)
         );
 
         await conn.commit();
+        invalidatePortalCaches(orgId);
         res.status(201).json({
             success: true,
             amount_paid: totalAmt,

@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import API from '../api'
+import { useLiveSync } from '../utils/portalSync'
 import TaxInvoiceModal from './TaxInvoiceModal'
 
 const fmt = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })
@@ -32,6 +33,7 @@ export default function DealerReceivables({ user }) {
     }, [])
 
     useEffect(() => { load() }, [load])
+    useLiveSync(load)
 
     if (loading) return <div className="kt-card"><p style={{ textAlign: 'center', padding: 40, color: 'var(--kt-text-muted)' }}>Loading receivables…</p></div>
     if (error)   return <div className="kt-toast kt-toast-error">{error} <button onClick={load} style={{ marginLeft: 10, cursor: 'pointer', background: 'none', border: '1px solid currentColor', borderRadius: 4, padding: '2px 8px' }}>Retry</button></div>

@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import API from '../api'
+import { useLiveSync } from '../utils/portalSync'
 
 const fmt = (n, dec = 2) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: dec })
 
@@ -30,6 +31,7 @@ export default function DealerAgeingStock({ user, onQuoteThan }) {
     }, [])
 
     useEffect(() => { load() }, [load])
+    useLiveSync(load)
 
     const visible = filter === 'all' ? rows : rows.filter(r => r.movement_speed === filter)
     const deadCount = rows.filter(r => r.movement_speed === 'dead').length

@@ -6,6 +6,7 @@ import { cache } from '../middleware/cacheMiddleware.js';
 import { flush } from '../cache.js';
 import { getOrgId } from '../tenantContext.js';
 import { auditFromReq } from '../services/auditService.js';
+import { invalidatePortalCaches } from '../services/cacheInvalidation.js';
 
 const router = express.Router();
 
@@ -33,8 +34,9 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard'), as
     try {
         const orgId = currentOrgId(req);
         conn = await pool.getConnection();
+        await conn.beginTransaction();
         const [existing] = await conn.query('SELECT bale_id FROM bales WHERE bale_code = ? AND organization_id = ?', [bale_code.trim(), orgId]);
-        if (existing) return res.status(409).json({ error: 'Bale code already exists' });
+        if (existing) { await conn.rollback(); return res.status(409).json({ error: 'Bale code already exists' }); }
 
         let resolvedSupplierId = supplier_id || null;
         let resolvedExpectedMeters = expected_meters !== undefined && expected_meters !== '' && expected_meters !== null
@@ -43,10 +45,10 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard'), as
         if (po_id) {
             const [po] = await conn.query(
                 `SELECT po_id, supplier_id, expected_meters FROM purchase_orders
-                 WHERE po_id = ? AND organization_id = ?`,
+                 WHERE po_id = ? AND organization_id = ? FOR UPDATE`,
                 [po_id, orgId]
             );
-            if (!po) return res.status(404).json({ error: 'Purchase order not found' });
+            if (!po) { await conn.rollback(); return res.status(404).json({ error: 'Purchase order not found' }); }
             if (!resolvedSupplierId) resolvedSupplierId = po.supplier_id;
             if (resolvedExpectedMeters === null && Number(po.expected_meters) > 0) {
                 resolvedExpectedMeters = Number(po.expected_meters);
@@ -74,8 +76,13 @@ router.post('/', checkPermission('MANAGE_PRODUCTS'), invalidate('dashboard'), as
             );
         }
 
+        await conn.commit();
+        invalidatePortalCaches(orgId);
         res.status(201).json({ success: true, bale_id: Number(result.insertId) });
-    } catch (err) { res.status(500).json({ error: err.message }); }
+    } catch (err) {
+        if (conn) await conn.rollback();
+        res.status(500).json({ error: err.message });
+    }
     finally { if (conn) conn.release(); }
 });
 

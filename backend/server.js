@@ -39,6 +39,7 @@ import agentChatRouter  from './routes/agentChat.js';
 import ordersRouter     from './routes/orders.js';
 import invoicesRouter   from './routes/invoices.js';
 import saasRouter       from './routes/saas.js';
+import weavingRouter    from './routes/weaving.js';
 import { tenantMiddleware } from './middleware/tenantMiddleware.js';
 import { createTenantRateLimiter } from './middleware/tenantRateLimiter.js';
 
@@ -115,6 +116,7 @@ app.use('/api/agents/user-chat',       agentChatRouter);
 app.use('/api/orders',                 ordersRouter);
 app.use('/api/invoices',               invoicesRouter);
 app.use('/api/saas',                   saasRouter);
+app.use('/api/weaving',                weavingRouter);
 
 // ── Health & Readiness ──────────────────────────────────────────────────────
 app.get('/health', (_req, res) => res.json({

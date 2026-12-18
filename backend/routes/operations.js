@@ -527,7 +527,7 @@ router.get('/search', async (req, res) => {
     const maxPrice     = req.query.max_price ? Number(req.query.max_price) : null;
     const remnantsOnly = req.query.remnants_only === 'true' || req.query.remnants_only === '1';
     const params       = [orgId];
-    const clauses      = ['t.remaining_stock > 0', 't.organization_id = ?'];
+    const clauses      = ['t.remaining_stock > 0', 't.organization_id = ?', "t.status = 'available'"];
     if (q) {
         clauses.push(`(t.than_code LIKE ? OR t.fabric_type LIKE ? OR t.color LIKE ?
             OR t.design LIKE ? OR COALESCE(t.shade_lot, '') LIKE ?

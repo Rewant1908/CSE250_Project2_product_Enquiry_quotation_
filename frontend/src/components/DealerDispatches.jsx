@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import API from '../api'
+import { useLiveSync } from '../utils/portalSync'
 
 const fmt = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })
 
@@ -60,6 +61,7 @@ export default function DealerDispatches({ user }) {
     }, [])
 
     useEffect(() => { load() }, [load])
+    useLiveSync(load)
 
     const dispatched  = rows.filter(r => r.delivery_status === 'in_transit' || r.delivery_status === 'out_for_delivery').length
     const delivered   = rows.filter(r => r.delivery_status === 'delivered').length

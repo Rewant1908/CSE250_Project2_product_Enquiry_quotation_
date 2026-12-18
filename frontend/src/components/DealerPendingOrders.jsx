@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import API from '../api'
+import { useLiveSync } from '../utils/portalSync'
 
 const fmt = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })
 
@@ -35,6 +36,7 @@ export default function DealerPendingOrders({ user }) {
     }, [])
 
     useEffect(() => { load() }, [load])
+    useLiveSync(load)
 
     const totalPending = rows.reduce((s, r) => s + Number(r.total_amount || 0), 0)
     const overdue      = rows.filter(r => r.days_open >= 7).length

@@ -20,6 +20,7 @@ import DealerDispatches     from './components/DealerDispatches'
 import Header               from './components/Header'
 import Footer               from './components/Footer'
 import SaasWorkspaceModal   from './components/SaasWorkspaceModal'
+import WeavingDashboard     from './components/weaving/WeavingDashboard'
 import API                  from './api'
 import { USER_TABS, ADMIN_TABS } from './constants/tabs'
 // theme.css imported first so App.css admin styles always win on shared selectors
@@ -216,6 +217,7 @@ function App() {
                     {activeTab === 7  && <QuotationHistory      user={user} />}
                     {activeTab === 8  && <AdminProductManager   user={user} />}
                     {activeTab === 9  && <AgentChat             user={user} />}
+                    {activeTab === 10 && <WeavingDashboard      user={user} />}
                 </TabErrorBoundary>
             </main>
             <footer className="admin-footer">

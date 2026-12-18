@@ -10,6 +10,7 @@ import { supplierTools    } from '../tools/supplierTools.js'
 import { transactionTools } from '../tools/transactionTools.js'
 import { customerTools    } from '../tools/customerTools.js'
 import { userTools        } from '../tools/userTools.js'
+import { weavingTools     } from '../tools/weavingTools.js'
 
 // Per-domain registry (for agent-scoped tool lookup)
 export const AGENT_TOOL_REGISTRY = {
@@ -25,6 +26,7 @@ export const AGENT_TOOL_REGISTRY = {
   transaction: transactionTools,
   customer:    customerTools,
   user:        userTools,
+  weaving:     weavingTools,
 }
 
 // Flat array of every tool — used by the coordinator / action agent
@@ -39,6 +41,7 @@ export const ALL_ACTION_TOOLS = [
   ...transactionTools,
   ...customerTools,
   ...userTools,
+  ...weavingTools,
 ]
 
 // Convenience helpers

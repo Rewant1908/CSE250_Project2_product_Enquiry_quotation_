@@ -15,6 +15,7 @@ import { checkPermission } from '../middleware/checkPermission.js';
 import { getOrgId } from '../tenantContext.js';
 import logger from '../logger.js';
 import { ensureOrderForQuotation } from '../services/orderToCashService.js';
+import { invalidatePortalCaches } from '../services/cacheInvalidation.js';
 import { auditFromReq } from '../services/auditService.js';
 
 const router = Router();
@@ -153,6 +154,7 @@ router.post('/from-quotation/:quotationId', checkPermission('MANAGE_ORDERS'), as
         await conn.beginTransaction();
         const { order, created } = await ensureOrderForQuotation(conn, orgId, quot.quotation_id, req.body || {});
         await conn.commit();
+        invalidatePortalCaches(orgId);
         res.status(created ? 201 : 200).json({ success: true, created, order });
     } catch (err) {
         if (conn) await conn.rollback();
@@ -172,7 +174,16 @@ router.patch('/:id/status', checkPermission('MANAGE_ORDERS'), async (req, res) =
     try {
         const orgId = currentOrgId(req);
         conn = await pool.getConnection();
-        const result = await conn.query(
+        await conn.beginTransaction();
+        const [existingOrder] = await conn.query(
+            `SELECT order_id, status FROM orders WHERE order_id = ? AND organization_id = ? FOR UPDATE`,
+            [req.params.id, orgId]
+        );
+        if (!existingOrder) {
+            await conn.rollback();
+            return res.status(404).json({ error: 'Order not found' });
+        }
+        await conn.query(
             `UPDATE orders
              SET status            = ?,
                  expected_dispatch = COALESCE(?, expected_dispatch),
@@ -181,11 +192,11 @@ router.patch('/:id/status', checkPermission('MANAGE_ORDERS'), async (req, res) =
              WHERE order_id = ? AND organization_id = ?`,
             [status, expected_dispatch || null, notes?.trim() || null, req.params.id, orgId]
         );
-        if (Number(result.affectedRows) === 0) {
-            return res.status(404).json({ error: 'Order not found' });
-        }
+        await conn.commit();
+        invalidatePortalCaches(orgId);
         res.json({ success: true, order_id: Number(req.params.id), status });
     } catch (err) {
+        if (conn) await conn.rollback();
         logger.error({ err }, '[orders] PATCH /:id/status');
         res.status(500).json({ error: err.message });
     } finally { if (conn) conn.release(); }
@@ -220,14 +231,20 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
         const orgId = currentOrgId(req);
         const orderId = Number(req.params.id);
         conn = await pool.getConnection();
+        await conn.beginTransaction();
         const [order] = await conn.query(
             `SELECT order_id, quotation_id, status, ordered_meters, dispatched_meters
-             FROM orders WHERE order_id = ? AND organization_id = ?`,
+             FROM orders WHERE order_id = ? AND organization_id = ? FOR UPDATE`,
             [orderId, orgId]
         );
-        if (!order) return res.status(404).json({ error: 'Order not found' });
-
-        await conn.beginTransaction();
+        if (!order) {
+            await conn.rollback();
+            return res.status(404).json({ error: 'Order not found' });
+        }
+        if (order.status === 'cancelled') {
+            await conn.rollback();
+            return res.status(409).json({ error: 'Cannot dispatch a cancelled order' });
+        }
         const dDate = dispatch_date || new Date().toISOString().slice(0, 10);
 
         let orderedMeters = order.ordered_meters != null ? Number(order.ordered_meters) : null;
@@ -343,6 +360,7 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
         );
 
         await conn.commit();
+        invalidatePortalCaches(orgId);
         const [saved] = await conn.query(
             `SELECT * FROM dispatches WHERE dispatch_id = ? AND organization_id = ?`,
             [dispatchId, orgId]

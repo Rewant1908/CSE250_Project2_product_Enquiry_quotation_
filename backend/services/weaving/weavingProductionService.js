@@ -3,6 +3,7 @@
 // warp beam traceability, loom assignments, immutable shift reporting, and overview metrics.
 
 import { recordAudit } from '../auditService.js';
+import { listLooms } from './weavingMasterService.js';
 import {
     WeavingError,
     withTransaction,

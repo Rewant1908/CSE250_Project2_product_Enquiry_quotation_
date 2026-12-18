@@ -2,10 +2,9 @@
  * tenantMiddleware.js — Milestone 2 Multi-Tenancy Resolver
  *
  * Establishes tenant context for all incoming HTTP requests.
- * Extracts tenant from:
- * 1. Authorization: Bearer <jwt> (claim: org_id)
- * 2. X-Organization-Id request header
- * 3. Default fallback: KT Impex (org_id = 1)
+ * Extracts tenant strictly from verified Authorization: Bearer <jwt> (claim: org_id).
+ * Unauthenticated requests default only to org_id = 1 context for public endpoints
+ * (auth, health, verified webhooks) and NEVER honor client-supplied X-Organization-Id headers.
  *
  * Sets req.orgId and wraps downstream handling in runWithTenant().
  */
@@ -28,19 +27,13 @@ export function tenantMiddleware(req, res, next) {
         try {
             const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
             req.user = decoded;
-            if (decoded.org_id) orgId = Number(decoded.org_id);
+            const parsedOrg = Number(decoded.org_id);
+            if (Number.isInteger(parsedOrg) && parsedOrg > 0) orgId = parsedOrg;
             if (decoded.user_id) userId = Number(decoded.user_id);
             if (decoded.role) role = decoded.role;
             if (decoded.org_slug) slug = decoded.org_slug;
         } catch {
             // Invalid or expired token: don't throw here; let checkPermission reject if required
-        }
-    }
-
-    if (!orgId && req.headers['x-organization-id']) {
-        const headerOrg = Number(req.headers['x-organization-id']);
-        if (!isNaN(headerOrg) && headerOrg > 0) {
-            orgId = headerOrg;
         }
     }
 

@@ -10,7 +10,7 @@ function currentOrgId(req) {
 }
 
 // ── GET /api/products ─────────────────────────────────────────────────────────
-router.get('/', async (req, res) => {
+router.get('/', checkPermission('VIEW_PRODUCTS'), async (req, res) => {
     let conn;
     try {
         const orgId = currentOrgId(req);
@@ -27,7 +27,7 @@ router.get('/', async (req, res) => {
 });
 
 // ── GET /api/products/:id ─────────────────────────────────────────────────────
-router.get('/:id', async (req, res) => {
+router.get('/:id', checkPermission('VIEW_PRODUCTS'), async (req, res) => {
     let conn;
     try {
         const orgId = currentOrgId(req);

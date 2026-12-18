@@ -521,8 +521,9 @@ function computeRolling(rows) {
 // ── GET /api/inventory/search ────────────────────────────────────────────────────────────────────
 // server.js mounts this router at /api/inventory — so Express strips that prefix.
 // The route must be /search (not /inventory/search) to match /api/inventory/search.
-router.get('/search', async (req, res) => {
+router.get('/search', checkPermission('VIEW_QUOTATIONS'), async (req, res) => {
     const orgId        = currentOrgId(req);
+    const canSeeCost   = ['owner', 'admin'].includes(req.user?.role);
     const q            = String(req.query.q || '').trim();
     const maxPrice     = req.query.max_price ? Number(req.query.max_price) : null;
     const remnantsOnly = req.query.remnants_only === 'true' || req.query.remnants_only === '1';
@@ -545,9 +546,9 @@ router.get('/search', async (req, res) => {
         const rows = await conn.query(
             `SELECT t.than_id, t.than_code, t.fabric_type, t.color, t.design,
                     t.gsm, t.shade_lot, t.width_inches, t.shrinkage_pct, t.finish_type, t.is_remnant,
-                    t.remaining_stock, t.selling_price, t.cost_per_meter,
+                    t.remaining_stock, t.selling_price,
+                    ${canSeeCost ? 't.cost_per_meter, ROUND(t.selling_price - t.cost_per_meter, 2) AS margin_per_meter,' : ''}
                     t.warehouse_location, t.movement_speed, t.image_url,
-                    ROUND(t.selling_price - t.cost_per_meter, 2) AS margin_per_meter,
                     p.product_name, p.category
              FROM thans t
              LEFT JOIN products p ON t.product_id = p.product_id AND p.organization_id = t.organization_id

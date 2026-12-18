@@ -546,4 +546,54 @@ describe('Weaving Pilot Readiness & Audit Fixes', () => {
         assert.equal(mixRecon.data.reconciliation.yarn_reconciliation.store_net_consumed, null);
         assert.equal(mixRecon.data.reconciliation.yarn_reconciliation.store_vs_shift_diff, null);
     });
+
+    it('4. Blocks unauthenticated catalog/inventory access, rejects X-Organization-Id spoofing, and hides cost/margin from dealers', async () => {
+        // 4a. Unauthenticated requests must be rejected (401) even if X-Organization-Id is supplied
+        for (const path of ['/api/products', '/api/products/1', `/api/inventory/search?q=PGR1-${nonce}`]) {
+            const noAuth = await fetch(`${baseUrl}${path}`);
+            assert.equal(noAuth.status, 401, `Expected 401 without token for ${path}`);
+
+            const spoofedUnauth = await fetch(`${baseUrl}${path}`, {
+                headers: { 'X-Organization-Id': '2' },
+            });
+            assert.equal(spoofedUnauth.status, 401, `Expected 401 with X-Organization-Id header for ${path}`);
+        }
+
+        // 4b. Token missing valid org_id must be rejected (401)
+        const noOrgToken = jwt.sign({ user_id: ownerId, username: `pr_owner_${nonce}`, role: 'owner' }, config.auth.jwtSecret, { expiresIn: '1h' });
+        const missingOrgRes = await api('GET', '/api/products', noOrgToken);
+        assert.equal(missingOrgRes.status, 401);
+
+        // 4c. Authenticated caller attempting X-Organization-Id override must receive 403
+        for (const path of ['/api/products', '/api/weaving/overview']) {
+            const mismatchRes = await fetch(`${baseUrl}${path}`, {
+                headers: {
+                    Authorization: `Bearer ${tokenOwner}`,
+                    'X-Organization-Id': '999',
+                },
+            });
+            assert.equal(mismatchRes.status, 403, `Expected 403 on mismatched X-Organization-Id for ${path}`);
+        }
+
+        // 4d. Dealer sees sellable roll without internal cost_per_meter / margin_per_meter; Owner sees both
+        const tokenDealer = jwt.sign({ user_id: ownerId, username: `pr_dealer_${nonce}`, role: 'dealer', org_id: orgId }, config.auth.jwtSecret, { expiresIn: '1h' });
+        const dealerSearch = await api('GET', `/api/inventory/search?q=PGR1-${nonce}`, tokenDealer);
+        assert.equal(dealerSearch.status, 200);
+        const dealerMatch = dealerSearch.data.find((r) => r.than_id === holdThanId);
+        assert.ok(dealerMatch, 'Dealer should discover accepted sellable roll');
+        assert.equal(dealerMatch.cost_per_meter, undefined);
+        assert.equal(dealerMatch.margin_per_meter, undefined);
+
+        const ownerSearch = await api('GET', `/api/inventory/search?q=PGR1-${nonce}`, tokenOwner);
+        assert.equal(ownerSearch.status, 200);
+        const ownerMatch = ownerSearch.data.find((r) => r.than_id === holdThanId);
+        assert.ok(ownerMatch);
+        assert.equal(Number(ownerMatch.cost_per_meter), 134.55);
+
+        // 4e. Weaving overview endpoint returns HTTP 200 with loom, WIP & policy summaries
+        const overviewRes = await api('GET', '/api/weaving/overview', tokenOwner);
+        assert.equal(overviewRes.status, 200);
+        assert.ok(typeof overviewRes.data.looms?.total === 'number');
+        assert.ok(overviewRes.data.policy);
+    });
 });

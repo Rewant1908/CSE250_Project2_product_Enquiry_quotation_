@@ -4,7 +4,7 @@
  * Attaches decoded user to req.user.
  *
  * Milestone 2: Multi-tenancy support.
- * - Extracts org_id from JWT payload (or X-Organization-Id header).
+ * - Extracts org_id strictly from verified JWT payload (rejects header overrides).
  * - Enforces permissions supporting 'owner', 'admin', 'staff', 'dealer', 'user'.
  * - Runs subsequent middleware and route handlers inside runWithTenant() context.
  */
@@ -21,6 +21,7 @@ export const PERMISSION_ROLES = {
     VIEW_ANALYTICS:           ['owner', 'admin'],
 
     // Products
+    VIEW_PRODUCTS:            ['owner', 'admin', 'dealer', 'user', 'staff'],
     MANAGE_PRODUCTS:          ['owner', 'admin'],
 
     // Quotations
@@ -99,8 +100,20 @@ export function checkPermission(requiredPermission) {
             return res.status(403).json({ error: `Forbidden: requires ${requiredPermission}` });
         }
 
+        const orgId = Number(decoded.org_id);
+        if (!Number.isInteger(orgId) || orgId <= 0) {
+            return res.status(401).json({ error: 'Unauthorized: token missing valid organization context' });
+        }
+
+        const headerOrgRaw = req.headers['x-organization-id'];
+        if (headerOrgRaw !== undefined && String(headerOrgRaw).trim() !== '') {
+            const headerOrg = Number(headerOrgRaw);
+            if (!Number.isInteger(headerOrg) || headerOrg !== orgId) {
+                return res.status(403).json({ error: 'Forbidden: X-Organization-Id header cannot override authenticated tenant' });
+            }
+        }
+
         req.user = decoded;
-        const orgId = Number(decoded.org_id || req.headers['x-organization-id'] || 1);
         req.orgId = orgId;
 
         // Wrap execution in AsyncLocalStorage tenant context

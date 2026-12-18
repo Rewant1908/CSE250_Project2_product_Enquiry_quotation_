@@ -27,9 +27,8 @@ export default function ProductCatalogue() {
     const [loading, setLoading]   = useState(true)
 
     useEffect(() => {
-        fetch(`${API}/api/products`)
-            .then(r => r.json())
-            .then(data => { setProducts(data); setLoading(false) })
+        API.get('/products')
+            .then(r => { setProducts(Array.isArray(r.data) ? r.data : []); setLoading(false) })
             .catch(() => setLoading(false))
     }, [])
 

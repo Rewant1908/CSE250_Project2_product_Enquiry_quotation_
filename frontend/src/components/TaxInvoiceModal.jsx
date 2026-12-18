@@ -66,9 +66,13 @@ export default function TaxInvoiceModal({ invoiceId, onClose, onPaid, endpointPr
 
     return (
         <div className="kt-modal-overlay" onClick={onClose}>
-            <div className="kt-modal" style={{ maxWidth: 760, width: '95%' }} onClick={e => e.stopPropagation()}>
-                <div className="kt-modal-header">
-                    <h3>Tax Invoice {invoice?.invoice_number || `#${invoiceId}`}</h3>
+            <div
+                className="kt-modal"
+                style={{ maxWidth: 760, width: '95%', background: '#ffffff', color: '#1e293b' }}
+                onClick={e => e.stopPropagation()}
+            >
+                <div className="kt-modal-header" style={{ background: '#ffffff', borderBottom: '1px solid #e2e8f0' }}>
+                    <h3 style={{ color: '#0f172a' }}>Tax Invoice {invoice?.invoice_number || `#${invoiceId}`}</h3>
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                         {invoice && (
                             <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => window.print()}>
@@ -79,7 +83,7 @@ export default function TaxInvoiceModal({ invoiceId, onClose, onPaid, endpointPr
                     </div>
                 </div>
 
-                <div className="kt-modal-body" style={{ padding: '1.25rem' }}>
+                <div className="kt-modal-body" style={{ padding: '1.25rem', background: '#ffffff', color: '#1e293b' }}>
                     {loading && <p style={{ color: '#64748b' }}>Loading invoice…</p>}
                     {error && <p style={{ color: '#b91c1c', fontSize: 13, marginBottom: 10 }}>{error}</p>}
 

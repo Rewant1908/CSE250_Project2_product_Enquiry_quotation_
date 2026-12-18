@@ -10,6 +10,7 @@
     "worker": "node --import ./backend/load-env.js backend/worker.js",
     "migrate": "node --import ./backend/load-env.js backend/migrations/runner.js up",
     "migrate:status": "node --import ./backend/load-env.js backend/migrations/runner.js status",
+    "backup": "node --import ./backend/load-env.js scripts/backup-db.mjs",
     "test": "NODE_ENV=test node --import ./backend/load-env.js --test --test-force-exit \"backend/tests/*.test.js\""
   },
   "repository": {

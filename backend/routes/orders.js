@@ -15,6 +15,7 @@ import { checkPermission } from '../middleware/checkPermission.js';
 import { getOrgId } from '../tenantContext.js';
 import logger from '../logger.js';
 import { ensureOrderForQuotation } from '../services/orderToCashService.js';
+import { auditFromReq } from '../services/auditService.js';
 
 const router = Router();
 
@@ -346,6 +347,12 @@ router.post('/:id/dispatch', checkPermission('MANAGE_ORDERS'), async (req, res) 
             `SELECT * FROM dispatches WHERE dispatch_id = ? AND organization_id = ?`,
             [dispatchId, orgId]
         );
+        auditFromReq(req, {
+            action: is_partial ? 'order.dispatch.partial' : 'order.dispatch',
+            resourceType: 'order',
+            resourceId: orderId,
+            details: { lr_number, transporter_name, dispatched_meters: legMeters, order_status: nextOrderStatus },
+        });
         res.status(existingDispatch ? 200 : 201).json({
             success: true,
             dispatch: saved,

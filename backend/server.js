@@ -40,6 +40,7 @@ import ordersRouter     from './routes/orders.js';
 import invoicesRouter   from './routes/invoices.js';
 import saasRouter       from './routes/saas.js';
 import { tenantMiddleware } from './middleware/tenantMiddleware.js';
+import { createTenantRateLimiter } from './middleware/tenantRateLimiter.js';
 
 // ── App ───────────────────────────────────────────────────────────────────
 const app  = express();
@@ -88,8 +89,9 @@ const authLimiter = rateLimit({
     message: { error: 'Too many authentication attempts, please try again later' },
 });
 
-// ── Multi-Tenancy Context ────────────────────────────────────────────────────
+// ── Multi-Tenancy Context & Per-Tenant Rate Limiter ──────────────────────────
 app.use(tenantMiddleware);
+app.use('/api', createTenantRateLimiter());
 
 // ── Mount routes ─────────────────────────────────────────────────────────────
 app.use('/api/auth',                   authLimiter, authRouter);
@@ -149,11 +151,17 @@ app.get('/ready', async (_req, res) => {
 app.use((_req, res) => res.status(404).json({ error: 'Route not found' }));
 
 // ── Global error handler ─────────────────────────────────────────────────────
-app.use((err, _req, res, _next) => {
+app.use((err, req, res, _next) => {
     if (err.message === 'CORS origin not allowed') {
         return res.status(403).json({ error: 'CORS origin not allowed' });
     }
-    logger.error({ err }, 'Unhandled error');
+    logger.error({
+        err,
+        orgId: req.orgId || null,
+        userId: req.user?.user_id || null,
+        method: req.method,
+        path: req.originalUrl,
+    }, 'Unhandled error');
     res.status(500).json({ error: 'Internal server error' });
 });
 

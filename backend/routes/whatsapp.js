@@ -72,14 +72,28 @@ function verifySignature(rawBody, signatureHeader) {
 }
 
 // ── GET /api/whatsapp/webhook — Meta verification ────────────────────────────
-function verifyWebhookChallenge(req, res) {
+async function verifyWebhookChallenge(req, res) {
     const mode      = req.query['hub.mode']
     const token     = req.query['hub.verify_token']
     const challenge = req.query['hub.challenge']
 
-    if (mode === 'subscribe' && token === process.env.WHATSAPP_VERIFY_TOKEN) {
-        logger.info('[whatsapp] Webhook verified by Meta')
-        return res.status(200).send(challenge)
+    if (mode === 'subscribe' && token) {
+        if (process.env.WHATSAPP_VERIFY_TOKEN && token === process.env.WHATSAPP_VERIFY_TOKEN) {
+            logger.info('[whatsapp] Webhook verified by Meta (env token)')
+            return res.status(200).send(challenge)
+        }
+        try {
+            const [orgMatch] = await pool.query(
+                `SELECT organization_id FROM organizations WHERE whatsapp_verify_token = ? AND is_active = 1 LIMIT 1`,
+                [String(token)]
+            )
+            if (orgMatch) {
+                logger.info({ orgId: orgMatch.organization_id }, '[whatsapp] Webhook verified by Meta (tenant token)')
+                return res.status(200).send(challenge)
+            }
+        } catch (err) {
+            logger.warn({ err: err.message }, '[whatsapp] tenant verify_token check failed')
+        }
     }
     logger.warn({ mode, token }, '[whatsapp] Webhook verification failed')
     res.sendStatus(403)
@@ -368,17 +382,32 @@ export async function handleInboundAsync(body) {
     const changes = entry?.changes?.[0]
     if (changes?.field !== 'messages') return
 
-    const value    = changes.value
-    const messages = value?.messages
+    const value         = changes.value
+    const phoneNumberId = value?.metadata?.phone_number_id || null
+    const messages      = value?.messages
     if (!messages?.length) return
+
+    let webhookOrgId = null
+    if (phoneNumberId) {
+        try {
+            const [orgRow] = await pool.query(
+                `SELECT organization_id FROM organizations WHERE whatsapp_phone_number_id = ? AND is_active = 1 LIMIT 1`,
+                [String(phoneNumberId)]
+            )
+            if (orgRow) webhookOrgId = Number(orgRow.organization_id)
+        } catch (err) {
+            logger.warn({ err: err.message, phoneNumberId }, '[whatsapp] org phone_number_id lookup failed')
+        }
+    }
 
     const msg  = messages[0]
     const from = msg.from
 
-    logger.info({ from, type: msg.type }, '[whatsapp] inbound message')
+    logger.info({ from, type: msg.type, phoneNumberId, webhookOrgId }, '[whatsapp] inbound message')
 
     // ── Resolve dealer identity first ────────────────────────────────────────
     const dealer = await resolveDealer(from, pool)
+    const activeOrgId = webhookOrgId || dealer?.organization_id || 1
 
     // ── Text message ─────────────────────────────────────────────────────────
     if (msg.type === 'text') {
@@ -392,13 +421,19 @@ export async function handleInboundAsync(body) {
             return
         }
 
+        if (webhookOrgId && dealer.organization_id && Number(dealer.organization_id) !== Number(webhookOrgId)) {
+            logger.warn({ from, dealerOrg: dealer.organization_id, webhookOrgId }, '[whatsapp] cross-tenant dealer mismatch blocked')
+            await sendWhatsAppMessage(from, fmtUnknownDealer())
+            return
+        }
+
         logger.info(
-            { from, user_id: dealer.user_id, role: dealer.role },
+            { from, user_id: dealer.user_id, role: dealer.role, orgId: activeOrgId },
             '[whatsapp] dealer identified'
         )
 
         await runWithTenant({
-            orgId: dealer.organization_id || 1,
+            orgId: activeOrgId,
             userId: dealer.user_id,
             role: dealer.role || 'dealer',
         }, async () => {

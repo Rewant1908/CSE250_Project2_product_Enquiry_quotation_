@@ -29,6 +29,7 @@ import { sendQuotationNotification } from '../services/whatsappService.js';
 import { enqueue, QUEUES, JOBS } from '../queue/index.js';
 import { getOrgId } from '../tenantContext.js';
 import { ensureOrderForQuotation } from '../services/orderToCashService.js';
+import { auditFromReq } from '../services/auditService.js';
 
 const router = Router();
 
@@ -353,6 +354,13 @@ router.patch('/:id/status', checkPermission('MANAGE_QUOTATION_STATUS'), async (r
         if (Number(updateResult.affectedRows) === 0) {
             return res.status(404).json({ error: 'Quotation not found or access denied' });
         }
+
+        auditFromReq(req, {
+            action: `quotation.status.${status}`,
+            resourceType: 'quotation',
+            resourceId: req.params.id,
+            details: { status, decline_reason },
+        });
 
         let createdOrder = null;
         if (status === 'accepted') {

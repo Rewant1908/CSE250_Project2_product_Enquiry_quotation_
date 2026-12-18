@@ -5,6 +5,7 @@ import { invalidate } from '../middleware/cacheMiddleware.js';
 import { cache } from '../middleware/cacheMiddleware.js';
 import { flush } from '../cache.js';
 import { getOrgId } from '../tenantContext.js';
+import { auditFromReq } from '../services/auditService.js';
 
 const router = express.Router();
 
@@ -238,6 +239,12 @@ router.post('/:id/thans', checkPermission('MANAGE_PRODUCTS'), invalidate('dashbo
         }
 
         await conn.commit();
+        auditFromReq(req, {
+            action: 'bale.breakdown',
+            resourceType: 'bale',
+            resourceId: baleId,
+            details: { inserted: insertedIds.length, short_meters: shortMeters },
+        });
         flush(`t:${orgId}:thans:*`).catch(() => {});
         flush('thans:*').catch(() => {});
 
@@ -341,6 +348,12 @@ router.post('/:id/return', checkPermission('MANAGE_PRODUCTS'), invalidate('dashb
         }
 
         await conn.commit();
+        auditFromReq(req, {
+            action: 'bale.mill_return',
+            resourceType: 'bale',
+            resourceId: baleId,
+            details: { debit_note_amount: debitAmt, reason: reason.trim(), returned_thans: openThans.length },
+        });
         flush(`t:${orgId}:thans:*`).catch(() => {});
         flush('thans:*').catch(() => {});
         res.json({

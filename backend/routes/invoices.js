@@ -20,6 +20,7 @@ import {
     getOrgBillingConfig,
     recordPaymentOnInvoice,
 } from '../services/orderToCashService.js';
+import { auditFromReq } from '../services/auditService.js';
 
 const router = Router();
 
@@ -304,6 +305,12 @@ router.post('/:id/payments', checkPermission('RECORD_PAYMENT'), async (req, res)
 
         const result = await recordPaymentOnInvoice(conn, orgId, Number(req.params.id), req.body || {});
         await conn.commit();
+        auditFromReq(req, {
+            action: 'invoice.payment.record',
+            resourceType: 'invoice',
+            resourceId: req.params.id,
+            details: { amount_paid: result.amount_paid, invoice_status: result.invoice_status },
+        });
         res.status(201).json({ success: true, ...result });
     } catch (err) {
         if (conn) await conn.rollback();
@@ -412,6 +419,12 @@ router.post('/:id/credit-notes', checkPermission('MANAGE_INVOICES'), async (req,
             `SELECT * FROM credit_notes WHERE credit_note_id = ? AND organization_id = ?`,
             [cnId, orgId]
         );
+        auditFromReq(req, {
+            action: 'invoice.credit_note.issue',
+            resourceType: 'credit_note',
+            resourceId: cnId,
+            details: { invoice_id: invoiceId, total_amount: totalCN, return_qty: qty, restock: Boolean(restock) },
+        });
         res.status(201).json({
             success: true,
             credit_note: saved,

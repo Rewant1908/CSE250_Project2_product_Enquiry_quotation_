@@ -21,6 +21,7 @@ import logger from '../logger.js';
 import { checkPermission } from '../middleware/checkPermission.js';
 import { getOrgId } from '../tenantContext.js';
 import { currentUsagePeriod, PLAN_LIMITS } from '../services/usageMeterService.js';
+import { auditFromReq } from '../services/auditService.js';
 
 const router = Router();
 const VALID_INVITE_ROLES = ['admin', 'staff', 'dealer'];
@@ -88,7 +89,9 @@ router.get('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) =
         const [org] = await conn.query(
             `SELECT organization_id, name, slug, currency, tax_rate, invoice_prefix, logo_url,
                     phone, email, address, plan, max_users, max_ai_messages_mo,
-                    ai_messages_used_mo, usage_period, is_active, created_at
+                    ai_messages_used_mo, usage_period, is_active, created_at,
+                    whatsapp_phone_number_id, whatsapp_verify_token,
+                    (whatsapp_token_enc IS NOT NULL AND whatsapp_token_enc <> '') AS has_whatsapp_token
              FROM organizations WHERE organization_id = ?`,
             [orgId]
         );
@@ -128,7 +131,10 @@ router.get('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) =
 
 // ── PUT /api/saas/organization ────────────────────────────────────────────────
 router.put('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
-    const { name, currency, tax_rate, invoice_prefix, logo_url, phone, email, address } = req.body;
+    const {
+        name, currency, tax_rate, invoice_prefix, logo_url, phone, email, address,
+        whatsapp_phone_number_id, whatsapp_verify_token, whatsapp_token,
+    } = req.body;
     if (!name?.trim()) return res.status(400).json({ error: 'Organization name is required' });
     const parsedTax = Number(tax_rate);
     if (tax_rate !== undefined && (Number.isNaN(parsedTax) || parsedTax < 0 || parsedTax > 50)) {
@@ -144,14 +150,17 @@ router.put('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) =
             : null;
         await conn.query(
             `UPDATE organizations
-             SET name           = ?,
-                 currency       = COALESCE(?, currency),
-                 tax_rate       = COALESCE(?, tax_rate),
-                 invoice_prefix = COALESCE(?, invoice_prefix),
-                 logo_url       = ?,
-                 phone          = ?,
-                 email          = ?,
-                 address        = ?
+             SET name                     = ?,
+                 currency                 = COALESCE(?, currency),
+                 tax_rate                 = COALESCE(?, tax_rate),
+                 invoice_prefix           = COALESCE(?, invoice_prefix),
+                 logo_url                 = ?,
+                 phone                    = ?,
+                 email                    = ?,
+                 address                  = ?,
+                 whatsapp_phone_number_id = COALESCE(?, whatsapp_phone_number_id),
+                 whatsapp_verify_token    = COALESCE(?, whatsapp_verify_token),
+                 whatsapp_token_enc       = COALESCE(?, whatsapp_token_enc)
              WHERE organization_id = ?`,
             [
                 name.trim(),
@@ -162,14 +171,25 @@ router.put('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) =
                 phone?.trim() || null,
                 email?.trim() || null,
                 address?.trim() || null,
+                whatsapp_phone_number_id?.trim() || null,
+                whatsapp_verify_token?.trim() || null,
+                whatsapp_token?.trim() || null,
                 orgId,
             ]
         );
         const [updated] = await conn.query(
-            `SELECT organization_id, name, slug, currency, tax_rate, invoice_prefix, logo_url, phone, email, address, plan
+            `SELECT organization_id, name, slug, currency, tax_rate, invoice_prefix, logo_url, phone, email, address, plan,
+                    whatsapp_phone_number_id, whatsapp_verify_token,
+                    (whatsapp_token_enc IS NOT NULL AND whatsapp_token_enc <> '') AS has_whatsapp_token
              FROM organizations WHERE organization_id = ?`,
             [orgId]
         );
+        auditFromReq(req, {
+            action: 'org.settings.update',
+            resourceType: 'organization',
+            resourceId: orgId,
+            details: { name: updated.name, currency: updated.currency, tax_rate: updated.tax_rate, invoice_prefix: updated.invoice_prefix },
+        });
         res.json({ success: true, organization: updated });
     } catch (err) {
         logger.error({ err }, '[saas] PUT /organization');
@@ -249,6 +269,12 @@ router.post('/invitations', checkPermission('MANAGE_SYSTEM'), async (req, res) =
             [orgId, email.trim().toLowerCase(), role, token, req.user.user_id, expiresAt]
         );
         const inviteUrl = `${config.frontendUrl}/?invite=${token}`;
+        auditFromReq(req, {
+            action: 'team.invite.create',
+            resourceType: 'invitation',
+            resourceId: ins.insertId,
+            details: { email: email.trim().toLowerCase(), role },
+        });
         res.status(201).json({
             success: true,
             invitation: {
@@ -291,6 +317,12 @@ router.patch('/members/:memberId', checkPermission('MANAGE_SYSTEM'), async (req,
              WHERE member_id = ? AND organization_id = ?`,
             [role || null, is_active !== undefined ? (is_active ? 1 : 0) : null, memberId, orgId]
         );
+        auditFromReq(req, {
+            action: 'team.member.update',
+            resourceType: 'member',
+            resourceId: memberId,
+            details: { role: role ?? member.role, is_active },
+        });
         res.json({ success: true });
     } catch (err) {
         logger.error({ err }, '[saas] PATCH /members/:memberId');
@@ -310,9 +342,103 @@ router.delete('/invitations/:inviteId', checkPermission('MANAGE_SYSTEM'), async 
             [Number(req.params.inviteId), orgId]
         );
         if (Number(r.affectedRows) === 0) return res.status(404).json({ error: 'Invitation not found' });
+        auditFromReq(req, {
+            action: 'team.invite.revoke',
+            resourceType: 'invitation',
+            resourceId: req.params.inviteId,
+        });
         res.json({ success: true });
     } catch (err) {
         logger.error({ err }, '[saas] DELETE /invitations/:inviteId');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── GET /api/saas/audit-logs — Per-Tenant Audit Trail ─────────────────────────
+router.get('/audit-logs', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        const { resource_type, action } = req.query;
+        const limit = Math.max(1, Math.min(250, Number(req.query.limit || 100)));
+        const clauses = ['organization_id = ?'];
+        const params = [orgId];
+        if (resource_type) { clauses.push('resource_type = ?'); params.push(String(resource_type)); }
+        if (action)        { clauses.push('action LIKE ?');     params.push(`%${String(action)}%`); }
+        params.push(limit);
+
+        conn = await pool.getConnection();
+        const logs = await conn.query(
+            `SELECT audit_id, organization_id, user_id, username, action, resource_type,
+                    resource_id, details_json, ip_address, created_at
+             FROM audit_logs
+             WHERE ${clauses.join(' AND ')}
+             ORDER BY audit_id DESC
+             LIMIT ?`,
+            params
+        );
+        res.json({ logs });
+    } catch (err) {
+        logger.error({ err }, '[saas] GET /audit-logs');
+        res.status(500).json({ error: err.message });
+    } finally { if (conn) conn.release(); }
+});
+
+// ── GET /api/saas/export — Tenant-Scoped Full Data Backup JSON ────────────────
+router.get('/export', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
+    let conn;
+    try {
+        const orgId = currentOrgId(req);
+        conn = await pool.getConnection();
+        const [organization] = await conn.query(
+            `SELECT organization_id, name, slug, currency, tax_rate, invoice_prefix,
+                    phone, email, address, plan, created_at
+             FROM organizations WHERE organization_id = ?`,
+            [orgId]
+        );
+        if (!organization) return res.status(404).json({ error: 'Organization not found' });
+
+        const exportTables = [
+            'products',
+            'suppliers',
+            'purchase_orders',
+            'bales',
+            'thans',
+            'customers',
+            'retailers',
+            'quotations',
+            'quotation_items',
+            'orders',
+            'dispatches',
+            'invoices',
+            'payments',
+            'credit_notes',
+            'cut_piece_bundles',
+            'supplier_payments',
+            'transactions',
+            'inventory_movements',
+            'audit_logs',
+        ];
+        const data = {};
+        for (const table of exportTables) {
+            data[table] = await conn.query(`SELECT * FROM ${table} WHERE organization_id = ?`, [orgId]);
+        }
+
+        auditFromReq(req, {
+            action: 'org.data.export',
+            resourceType: 'organization',
+            resourceId: orgId,
+            details: { tables: exportTables.length },
+        });
+
+        res.setHeader('Content-Disposition', `attachment; filename="erp-export-${organization.slug || orgId}.json"`);
+        res.json({
+            exported_at: new Date().toISOString(),
+            organization,
+            data,
+        });
+    } catch (err) {
+        logger.error({ err }, '[saas] GET /export');
         res.status(500).json({ error: err.message });
     } finally { if (conn) conn.release(); }
 });

@@ -11,8 +11,11 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
     const [form, setForm]       = useState({
         name: '', currency: 'NPR', tax_rate: '13', invoice_prefix: 'KTI',
         logo_url: '', phone: '', email: '', address: '',
+        whatsapp_phone_number_id: '', whatsapp_verify_token: '', whatsapp_token: '',
     })
     const [savingOrg, setSavingOrg] = useState(false)
+    const [auditLogs, setAuditLogs] = useState([])
+    const [exporting, setExporting] = useState(false)
 
     const [members, setMembers]         = useState([])
     const [invitations, setInvitations] = useState([])
@@ -48,10 +51,15 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
                     phone: o.phone || '',
                     email: o.email || '',
                     address: o.address || '',
+                    whatsapp_phone_number_id: o.whatsapp_phone_number_id || '',
+                    whatsapp_verify_token: o.whatsapp_verify_token || '',
+                    whatsapp_token: '',
                 })
             }
             setMembers(memRes.data?.members || [])
             setInvitations(memRes.data?.invitations || [])
+            const auditRes = await API.get('/saas/audit-logs?limit=60').catch(() => ({ data: { logs: [] } }))
+            setAuditLogs(auditRes.data?.logs || [])
             if (user?.platform_role === 'super_admin') {
                 const sRes = await API.get('/saas/super/organizations').catch(() => ({ data: { organizations: [] } }))
                 setSuperOrgs(sRes.data?.organizations || [])
@@ -120,6 +128,27 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
         }
     }
 
+    const handleDownloadExport = async () => {
+        setExporting(true)
+        try {
+            const res = await API.get('/saas/export')
+            const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: 'application/json' })
+            const url = URL.createObjectURL(blob)
+            const a = document.createElement('a')
+            a.href = url
+            a.download = `erp-export-${org?.slug || org?.organization_id || 'org'}.json`
+            document.body.appendChild(a)
+            a.click()
+            a.remove()
+            URL.revokeObjectURL(url)
+            notify('Tenant data export downloaded', 'success')
+        } catch (err) {
+            notify(err?.response?.data?.error || 'Export failed', 'error')
+        } finally {
+            setExporting(false)
+        }
+    }
+
     const handleSuperPatch = async (targetOrgId, patch) => {
         try {
             await API.patch(`/saas/super/organizations/${targetOrgId}`, patch)
@@ -150,6 +179,7 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
                     <button className={`btn ${tab === 'settings' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('settings')}>🏢 Branding &amp; Tax</button>
                     <button className={`btn ${tab === 'team' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('team')}>👥 Team &amp; Invites ({members.length})</button>
                     <button className={`btn ${tab === 'usage' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('usage')}>📊 Plan &amp; AI Metering</button>
+                    <button className={`btn ${tab === 'audit' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('audit')}>🧾 Audit &amp; Export ({auditLogs.length})</button>
                     {user?.platform_role === 'super_admin' && (
                         <button className={`btn ${tab === 'super' ? 'btn-primary' : 'btn-secondary'}`} style={{ fontSize: 12 }} onClick={() => setTab('super')}>🛡️ Super-Admin Console</button>
                     )}
@@ -206,6 +236,18 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
                                 <div className="form-group">
                                     <label>Business Address</label>
                                     <input value={form.address} onChange={e => setForm(f => ({ ...f, address: e.target.value }))} />
+                                </div>
+                                <div className="form-group">
+                                    <label>WhatsApp Phone Number ID</label>
+                                    <input value={form.whatsapp_phone_number_id} onChange={e => setForm(f => ({ ...f, whatsapp_phone_number_id: e.target.value }))} placeholder="Meta Cloud phone_number_id" />
+                                </div>
+                                <div className="form-group">
+                                    <label>WhatsApp Verify Token</label>
+                                    <input value={form.whatsapp_verify_token} onChange={e => setForm(f => ({ ...f, whatsapp_verify_token: e.target.value }))} placeholder="Webhook verify token" />
+                                </div>
+                                <div className="form-group">
+                                    <label>WhatsApp Access Token {org?.has_whatsapp_token ? '(Configured)' : '(optional)'}</label>
+                                    <input type="password" value={form.whatsapp_token} onChange={e => setForm(f => ({ ...f, whatsapp_token: e.target.value }))} placeholder="Leave blank to keep existing" />
                                 </div>
                             </div>
                             <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
@@ -320,6 +362,40 @@ export default function SaasWorkspaceModal({ user, onClose, onOrgUpdated }) {
                             <div style={{ fontSize: 13, color: '#475569' }}>
                                 Active Catalogue Products: <strong>{usage.total_products}</strong> · Active Plan: <strong style={{ textTransform: 'uppercase' }}>{org?.plan}</strong>
                             </div>
+                        </div>
+                    )}
+
+                    {!loading && tab === 'audit' && (
+                        <div>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
+                                <div>
+                                    <h4 style={{ margin: 0, fontSize: 14 }}>Workspace Audit Log &amp; Tenant Data Export</h4>
+                                    <div style={{ fontSize: 12, color: '#64748b' }}>Every mutation across quotations, dispatches, invoices, mill returns &amp; settings is logged per organization.</div>
+                                </div>
+                                <button type="button" className="btn btn-primary" disabled={exporting} onClick={handleDownloadExport}>
+                                    {exporting ? 'Exporting…' : '⬇ Export Full Tenant JSON'}
+                                </button>
+                            </div>
+                            <table className="detail-table" style={{ width: '100%', fontSize: 12 }}>
+                                <thead>
+                                    <tr><th>Time</th><th>Actor</th><th>Action</th><th>Resource</th><th>Details</th></tr>
+                                </thead>
+                                <tbody>
+                                    {auditLogs.length === 0 ? (
+                                        <tr><td colSpan={5} style={{ textAlign: 'center', color: '#94a3b8', padding: '1.25rem' }}>No audit events recorded yet.</td></tr>
+                                    ) : auditLogs.map(a => (
+                                        <tr key={a.audit_id}>
+                                            <td style={{ whiteSpace: 'nowrap' }}>{String(a.created_at).slice(0, 19).replace('T', ' ')}</td>
+                                            <td><strong>{a.username || 'system'}</strong></td>
+                                            <td><code>{a.action}</code></td>
+                                            <td>{a.resource_type}{a.resource_id ? ` #${a.resource_id}` : ''}</td>
+                                            <td style={{ fontSize: 11, color: '#475569', maxWidth: 260, wordBreak: 'break-word' }}>
+                                                {typeof a.details_json === 'string' ? a.details_json : JSON.stringify(a.details_json || {})}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
                         </div>
                     )}
 

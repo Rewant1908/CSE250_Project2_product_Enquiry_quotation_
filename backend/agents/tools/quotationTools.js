@@ -1,7 +1,7 @@
 // backend/agents/tools/quotationTools.js
 // NULL SAFETY: All optional params use anyOf:[type, null].
 
-import { getOrgId } from '../../tenantContext.js'
+import { getOrgId, getTenantContext } from '../../tenantContext.js'
 import {
   createQuotationTransactional,
   ensureOrderForQuotation,
@@ -285,7 +285,7 @@ export const quotationTools = [
       const conn = await db.getConnection()
       try {
         await conn.beginTransaction()
-        const created = await createQuotationTransactional(conn, orgId, 1, {
+        const created = await createQuotationTransactional(conn, orgId, getTenantContext()?.userId ?? null, {
           customer_name: args.customer_name,
           contact_phone: args.contact_phone,
           items: args.items || [],

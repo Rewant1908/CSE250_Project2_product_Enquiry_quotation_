@@ -4,30 +4,11 @@
 
 import express from 'express';
 import pool from '../db.js';
-import logger from '../logger.js';
-import { checkPermission, PERMISSION_ROLES } from '../middleware/checkPermission.js';
-import { WeavingError as DomainError } from '../services/weaving/weavingCommon.js';
+import { PERMISSION_ROLES } from '../middleware/checkPermission.js';
+import { handle, actorFromReq } from './handler.js';
 import * as lots from '../services/processing/processLotService.js';
 
 const router = express.Router();
-
-const actorFromReq = (req) => ({ user_id: req.user.user_id, username: req.user.username, ipAddress: req.ip });
-
-const handle = (permission, fn, status = 200) => [
-    checkPermission(permission),
-    async (req, res) => {
-        try {
-            const data = await fn(req);
-            res.status(data.idempotentReplay ? 200 : status).json({ success: true, ...data });
-        } catch (err) {
-            if (err instanceof DomainError) {
-                return res.status(err.status).json({ success: false, error: err.message, code: err.code });
-            }
-            logger.error({ err, path: req.originalUrl }, '[processing] request failed');
-            res.status(500).json({ success: false, error: 'Internal server error' });
-        }
-    },
-];
 
 const lotId = (req) => Number(req.params.id);
 

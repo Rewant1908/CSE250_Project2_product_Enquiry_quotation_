@@ -397,7 +397,7 @@ router.get('/rolls', checkPermission('WEAVING_VIEW'), async (req, res) => {
 router.post('/rolls', checkPermission('WEAVING_RECEIVE_ROLL'), async (req, res) => {
     try {
         const roll = await rollQc.receiveGreyRoll(pool, currentOrgId(req), req.body || {}, actorFromReq(req));
-        res.status(201).json({ success: true, roll });
+        res.status(roll.idempotentReplay ? 200 : 201).json({ success: true, roll });
     } catch (err) {
         handleError(res, err, 'POST /rolls');
     }

@@ -4,6 +4,8 @@
 
 import { recordAudit } from '../auditService.js';
 import { listLooms } from './weavingMasterService.js';
+import { lengthToMeters, sqlMeters } from '../units.js';
+import { assertModuleOn } from '../moduleService.js';
 import {
     WeavingError,
     withTransaction,
@@ -87,6 +89,7 @@ export async function createProductionOrder(pool, orgId, payload, actor = {}) {
     }
 
     return withTransaction(pool, async (conn) => {
+        await assertModuleOn(conn, orgId, 'weaving');
         const [construction] = await conn.query(
             'SELECT * FROM fabric_constructions WHERE construction_id = ? AND organization_id = ?',
             [construction_id, orgId]
@@ -905,7 +908,7 @@ export async function getWeavingOverview(pool, orgId) {
             conn.query(
                 `SELECT inspection_status,
                         COUNT(*) AS roll_count,
-                        COALESCE(SUM(measured_length), 0) AS total_length
+                        COALESCE(SUM(${sqlMeters('measured_length', 'unit')}), 0) AS total_length
                  FROM weaving_grey_rolls
                  WHERE organization_id = ?
                  GROUP BY inspection_status`,
@@ -950,10 +953,10 @@ export async function getWeavingOverview(pool, orgId) {
 
         const totalPlannedOpen = orders
             .filter((o) => !['completed', 'cancelled'].includes(o.status))
-            .reduce((s, o) => s + Number(o.planned_qty || 0), 0);
+            .reduce((s, o) => s + lengthToMeters(o.planned_qty || 0, o.unit), 0);
         const totalProducedOpen = orders
             .filter((o) => !['completed', 'cancelled'].includes(o.status))
-            .reduce((s, o) => s + Number(o.produced_qty || 0), 0);
+            .reduce((s, o) => s + lengthToMeters(o.produced_qty || 0, o.unit), 0);
 
         return {
             policy,

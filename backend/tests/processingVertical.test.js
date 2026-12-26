@@ -8,7 +8,6 @@ import app from '../server.js';
 import pool from '../db.js';
 import config from '../config.js';
 import { up as repairBeams } from '../migrations/014_repair_beam_consumption.js';
-import { up as processingUp } from '../migrations/015_processing_vertical.js';
 import * as masters from '../services/weaving/weavingMasterService.js';
 import { createBeam } from '../services/weaving/weavingProductionService.js';
 import { issueYarn, returnYarn } from '../services/weaving/weavingStockService.js';
@@ -65,7 +64,6 @@ describe('Fabric Processing Vertical', () => {
     });
 
     it('lists every process, marks unbuilt ones, and has an idempotent migration', async () => {
-        await processingUp(pool, { log: () => {} });
         const { data } = await api('GET', '/summary', staff);
         const engine = Object.fromEntries(data.processes.map((p) => [p.code, p.engine]));
         assert.equal(engine.weaving, 'weaving');

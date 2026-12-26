@@ -69,7 +69,7 @@ MariaDB (46 tables, migrations 001–015, FOR UPDATE transactions, ACID triggers
 
 ## 4. Role-Based Portals & Modules
 
-### Admin / Owner Portal (`role: 'owner' | 'admin'` — 11 Tabs)
+### Admin / Owner Portal (`role: 'owner' | 'admin'` — 12 Tabs)
 1. **Operations** (`OperationsDashboard`) — Inventory KPIs, valuation & unrealized margin, live than search, rack transfers, shrinkage/damage adjustments, remnant filtering, and Cut-Piece Bundles.
 2. **Dead Stock** (`DeadStockAnalytics`) — 60+ day idle capital tracking, configurable threshold, clearance markdowns.
 3. **Analytics** (`AnalyticsDashboard`) — Monthly P&L, payment aging, GST/VAT Tax Register (sales/purchases/debit notes/HSN), Festival Demand Forecast, supplier/retailer margins.
@@ -121,7 +121,20 @@ Available rolls (`thans`) ─► Process lot (in-house or job worker) ─► Rec
 - Loss more than 1% above the lot's expected loss needs an owner/admin and a written reason.
 - API: `/api/processing`. Job charges are included in roll cost but are not yet posted to supplier payables.
 
-## 6. Database Schema & Migrations (`001`–`015`)
+### Setup and phone screens
+
+**Setup** (owner/admin tab, API under `/api/setup`):
+
+- **Import data**: fabric rolls, customers, suppliers and yarn from `.xlsx` or `.csv`. Every row is checked first; one bad row means nothing is saved. Lengths in yards are stored in metres.
+- **Departments**: switch processes on or off. A manufacturing process that is off refuses new jobs in the API too. Office switches only hide menu screens.
+- **Staff phones**: choose which jobs each staff member sees. This is not a permission.
+- **Tally export**: ledgers and sales, receipt and credit-note vouchers as TallyPrime XML. Purchases and job-work bills are not exported.
+
+**Phone screens** (API under `/api/floor`) open by default for staff on a small screen, in English, Hindi and Nepali (`frontend/src/components/floor/strings.js`). Camera scanning needs HTTPS (or localhost); typing a code or using a handheld scanner works anywhere.
+
+Warehouse stock (`thans`) is always in metres. Convert with `backend/services/units.js` whenever a weaving order quantity becomes stock. Migration 016 corrects rolls that were stocked in yards before this rule existed.
+
+## 6. Database Schema & Migrations (`001`–`017`)
 
 Managed via `backend/migrations/runner.js`:
 - `001_baseline` – `003_import_memory_files`: Core wholesale/O2C tables, triggers, and DB-backed `agent_memories`.

@@ -21,8 +21,10 @@ import Header               from './components/Header'
 import Footer               from './components/Footer'
 import SaasWorkspaceModal   from './components/SaasWorkspaceModal'
 import ManufacturingHub     from './components/manufacturing/ManufacturingHub'
+import SetupPage            from './components/setup/SetupPage'
+import FloorApp             from './components/floor/FloorApp'
 import API                  from './api'
-import { USER_TABS, ADMIN_TABS } from './constants/tabs'
+import { USER_TABS, ADMIN_TABS, TAB_MODULE } from './constants/tabs'
 // theme.css imported first so App.css admin styles always win on shared selectors
 import './theme.css'
 import './App.css'
@@ -79,6 +81,9 @@ function App() {
     const [prefillThan, setPrefillThan]       = useState(null)
     const [orgs, setOrgs]                     = useState([])
     const [workspaceOpen, setWorkspaceOpen]   = useState(false)
+    const [modulesOff, setModulesOff]         = useState([])
+    // null = decide by device: staff on a phone start on the phone screens
+    const [floorChoice, setFloorChoice]       = useState(null)
 
     const handleQuoteThan = (thanOffer) => {
         setPrefillThan(thanOffer)
@@ -96,6 +101,8 @@ function App() {
         localStorage.removeItem(TOKEN_KEY)
         setOrgs([])
         setWorkspaceOpen(false)
+        setModulesOff([])
+        setFloorChoice(null)
         setUser(null)
         setActiveTab(0)
     }
@@ -130,6 +137,12 @@ function App() {
         API.get('/saas/my-orgs').then(r => setOrgs(r.data?.orgs || [])).catch(() => {})
     }, [user?.user_id, user?.org_id])
 
+    const showModules = (list) => setModulesOff(list.filter((m) => !m.is_on).map((m) => m.code))
+    useEffect(() => {
+        if (!['owner', 'admin', 'staff'].includes(user?.role)) return
+        API.get('/setup/modules').then(r => showModules(r.data.modules)).catch(() => {})
+    }, [user?.role, user?.org_id])
+
     useEffect(() => {
         const handleExpiry = () => {
             setSessionExpired(true)
@@ -147,15 +160,11 @@ function App() {
     const isAdmin = user.role === 'admin' || user.role === 'owner'
     const isStaff = user.role === 'staff'
     const isInternal = isAdmin || isStaff
-    const visibleTabs = isAdmin
-        ? [10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((idx) => ({ label: ADMIN_TABS[idx], idx })) // Manufacturing first
-        : [
-            { label: ADMIN_TABS[10], idx: 10 },
-            { label: ADMIN_TABS[7], idx: 7 },
-        ]
-    const resolvedTab = isAdmin
-        ? activeTab
-        : (activeTab === 7 || activeTab === 10 ? activeTab : 10)
+    const visibleTabs = (isAdmin ? [10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11] : [10, 7]) // Manufacturing first
+        .filter((idx) => !modulesOff.includes(TAB_MODULE[idx]))
+        .map((idx) => ({ label: ADMIN_TABS[idx], idx }))
+    const resolvedTab = visibleTabs.some((t) => t.idx === activeTab) ? activeTab : 10
+    const showFloor = isInternal && (floorChoice ?? (isStaff && window.matchMedia('(max-width: 640px)').matches))
 
     const sessionBanner = sessionExpired && (
         <div style={{
@@ -175,6 +184,13 @@ function App() {
 
     const brandName = user.org_name || 'KT Impex'
     const brandInitials = brandName.split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || 'KT'
+
+    if (showFloor) return (
+        <>
+            {sessionBanner}
+            <FloorApp user={user} onDesk={() => setFloorChoice(false)} onLogout={handleLogout} />
+        </>
+    )
 
     // ── Internal Operations / Admin / Weaving Staff layout ─────────────────
     if (isInternal) return (
@@ -199,6 +215,10 @@ function App() {
                             {orgs.map(o => <option key={o.organization_id} value={o.organization_id}>{o.name} ({o.org_role})</option>)}
                         </select>
                     )}
+                    <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '5px 10px' }}
+                        onClick={() => setFloorChoice(true)}>
+                        Phone screens
+                    </button>
                     {isAdmin && (
                         <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '5px 10px' }}
                             onClick={() => setWorkspaceOpen(true)}>
@@ -231,6 +251,7 @@ function App() {
                     {isAdmin && resolvedTab === 8  && <AdminProductManager   user={user} />}
                     {isAdmin && resolvedTab === 9  && <AgentChat             user={user} />}
                     {resolvedTab === 10            && <ManufacturingHub      user={user} />}
+                    {isAdmin && resolvedTab === 11 && <SetupPage             onModules={showModules} />}
                 </TabErrorBoundary>
             </main>
             <footer className="admin-footer">

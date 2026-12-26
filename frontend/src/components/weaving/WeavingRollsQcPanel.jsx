@@ -19,6 +19,7 @@ export default function WeavingRollsQcPanel({
         weight_kg: '',
         warehouse_location: 'GREY_STORE',
     })
+    const orderUnit = orders.find((o) => String(o.production_order_id) === rollForm.production_order_id)?.unit
     const [inspectRollId, setInspectRollId] = useState(null)
     const [rollDetail, setRollDetail] = useState(null)
     const [inspectForm, setInspectForm] = useState({
@@ -99,7 +100,7 @@ export default function WeavingRollsQcPanel({
                         {beams.map((b) => <option key={b.beam_id} value={b.beam_id}>{b.beam_code}</option>)}
                     </select>
                     <input className="input" placeholder="Roll Code (auto if blank)" value={rollForm.roll_code} onChange={(e) => setRollForm({ ...rollForm, roll_code: e.target.value })} />
-                    <input className="input" type="number" step="0.01" min="0.01" placeholder="Measured Length (m) *" value={rollForm.measured_length} onChange={(e) => setRollForm({ ...rollForm, measured_length: e.target.value })} required />
+                    <input className="input" type="number" step="0.01" min="0.01" placeholder={`Measured length${orderUnit ? ` in ${orderUnit}s` : ''} *`} value={rollForm.measured_length} onChange={(e) => setRollForm({ ...rollForm, measured_length: e.target.value })} required />
                     <input className="input" type="number" step="0.001" min="0.01" placeholder="Weight kg (optional)" value={rollForm.weight_kg} onChange={(e) => setRollForm({ ...rollForm, weight_kg: e.target.value })} />
                     <input className="input" placeholder="Store Location" value={rollForm.warehouse_location} onChange={(e) => setRollForm({ ...rollForm, warehouse_location: e.target.value })} />
                     <button className="btn btn-primary" type="submit">Receive Grey Roll</button>

@@ -1,0 +1,39 @@
+.floor { min-height: 100vh; max-width: 520px; margin: 0 auto; padding: 0 16px 32px; display: flex; flex-direction: column; color: var(--ink); font-size: 17px; }
+.floor header, .floor footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 0; }
+.floor header select, .floor header button, .floor footer button {
+    min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); font: inherit; font-size: 15px; cursor: pointer;
+}
+.floor main { flex: 1; }
+.floor h1 { font-size: 24px; margin: 8px 0 16px; color: var(--red-dark); }
+.floor h2 { font-size: 18px; margin: 0 0 14px; }
+.floor form { display: flex; flex-direction: column; gap: 16px; }
+.floor label > span, .floor legend { display: block; margin-bottom: 6px; font-weight: 600; }
+.floor main input:not([type=radio]) { width: 100%; min-height: 54px; padding: 0 14px; font-size: 20px; border: 1px solid var(--muted); border-radius: 8px; background: #fff; color: var(--ink); }
+.floor-row { display: flex; flex-direction: column; gap: 3px; width: 100%; margin-bottom: 10px; padding: 16px; text-align: left; font: inherit; background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }
+.floor-row strong { font-size: 20px; }
+.floor-row span { color: var(--muted); font-size: 15px; }
+.floor-big, .floor-second, .floor-type button { min-height: 56px; width: 100%; padding: 0 16px; border-radius: 10px; font: inherit; font-size: 19px; font-weight: 700; cursor: pointer; border: 1px solid var(--red); }
+.floor-big { background: var(--red); color: #fff; }
+.floor-second, .floor-type button { background: transparent; color: var(--red); }
+.floor button:disabled { opacity: .55; cursor: wait; }
+.floor button:focus-visible, .floor input:focus-visible, .floor select:focus-visible { outline: 3px solid var(--red); outline-offset: 2px; }
+.floor-shifts { border: 0; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.floor-shifts label { position: relative; }
+.floor-shifts label > span { margin: 0; display: grid; place-items: center; min-height: 54px; border: 1px solid var(--muted); border-radius: 8px; font-size: 20px; cursor: pointer; }
+.floor-shifts input { position: absolute; opacity: 0; }
+.floor-shifts input:checked + span { background: var(--red); color: #fff; border-color: var(--red); }
+.floor-shifts input:focus-visible + span { outline: 3px solid var(--red); outline-offset: 2px; }
+.floor-quality { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 14px 0; }
+.floor-quality button { min-height: 64px; padding: 4px; border-radius: 10px; border: 2px solid currentColor; background: #fff; font: inherit; font-weight: 700; cursor: pointer; }
+.floor-good { color: #166534; } .floor-hold { color: #92400e; } .floor-reject { color: #b91c1c; }
+.floor-good.picked { background: #166534; color: #fff; } .floor-hold.picked { background: #92400e; color: #fff; } .floor-reject.picked { background: #b91c1c; color: #fff; }
+.floor-scan { display: flex; flex-direction: column; gap: 14px; margin-bottom: 18px; }
+.floor-scan video { width: 100%; max-height: 50vh; object-fit: cover; border-radius: 10px; background: #000; }
+.floor .floor-type { flex-direction: row; align-items: end; gap: 10px; }
+.floor-type label { flex: 1; min-width: 0; } .floor-type button { width: auto; }
+.floor-card { display: flex; flex-direction: column; gap: 4px; padding: 14px 16px; margin-bottom: 16px; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; }
+.floor-card strong { font-size: 20px; }
+.floor-error { color: #b91c1c; font-weight: 600; margin: 0 0 14px; }
+.floor-done { display: flex; flex-direction: column; align-items: center; gap: 16px; text-align: center; }
+.floor-done h2 { color: #166534; font-size: 26px; margin: 10px 0 0; }
+.floor-label { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 14px; background: #fff; color: #000; }

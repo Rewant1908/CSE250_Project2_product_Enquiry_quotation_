@@ -13,7 +13,7 @@ export default function ManufacturingHub({ user }) {
     const load = useCallback(async () => {
         try {
             const res = await API.get('/processing/summary')
-            setProcesses(res.data.processes)
+            setProcesses(res.data.processes.filter((p) => p.is_on))
             setError('')
         } catch (err) {
             setError(err?.response?.data?.error || 'Could not load manufacturing processes')
@@ -44,7 +44,7 @@ export default function ManufacturingHub({ user }) {
                                 ? 'Not built yet'
                                 : p.open === 0
                                     ? 'Nothing open'
-                                    : `${p.open} open · ${p.pending_qty.toLocaleString()} ${p.engine === 'weaving' ? 'to weave' : 'm pending'}`}
+                                    : `${p.open} open · ${p.pending_qty.toLocaleString()} m ${p.engine === 'weaving' ? 'to weave' : 'pending'}`}
                             {p.overdue > 0 && <em> · {p.overdue} overdue</em>}
                         </span>
                     </button>

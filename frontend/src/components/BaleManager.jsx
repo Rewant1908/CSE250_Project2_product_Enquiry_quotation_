@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from 'react'
 import API from '../api'
+import RollQr from './ui/RollQr'
 
 const SPEED_COLORS = { fast: '#22c55e', medium: '#f59e0b', slow: '#ef4444', new: '#6366f1', dead: '#9ca3af' }
 
@@ -15,24 +16,6 @@ const emptyThanRow = () => ({
     meter_length: '', cost_per_meter: '', selling_price: '',
     warehouse_location: '', product_id: ''
 })
-
-function RollBarcodeSvg({ code = '' }) {
-    const bits = String(code).split('').flatMap(ch => {
-        const n = ch.charCodeAt(0)
-        return [1, (n & 1) ? 2 : 1, 1, (n & 2) ? 2 : 1, 1, (n & 4) ? 2 : 1]
-    })
-    let x = 2
-    const rects = []
-    bits.forEach((w, i) => {
-        if (i % 2 === 0) rects.push(<rect key={i} x={x} y={0} width={w * 1.4} height={26} fill="#111827" />)
-        x += w * 1.5
-    })
-    return (
-        <svg viewBox={`0 0 ${Math.max(x + 2, 40)} 28`} style={{ width: '100%', height: 28, display: 'block' }}>
-            {rects}
-        </svg>
-    )
-}
 
 function marginPct(cost, sell) {
     const c = Number(cost), s = Number(sell)
@@ -483,7 +466,7 @@ function BaleManagerInner({ user }) {
                                         <span style={{ fontFamily: 'monospace', fontSize: 14 }}>{t.than_code}</span>
                                         <span>NPR {Number(t.selling_price).toFixed(0)}/m</span>
                                     </div>
-                                    <RollBarcodeSvg code={t.than_code} />
+                                    <RollQr code={t.than_code} size={84} />
                                     <div style={{ marginTop: 6, fontWeight: 600 }}>{t.fabric_type} · {[t.color, t.design].filter(Boolean).join(' / ') || 'Standard'}</div>
                                     <div style={{ color: '#475569', fontSize: 11, marginTop: 2 }}>
                                         {[

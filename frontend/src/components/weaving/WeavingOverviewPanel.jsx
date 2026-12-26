@@ -66,7 +66,7 @@ export default function WeavingOverviewPanel({
                     <div style={{ fontSize: '0.8rem', opacity: 0.75 }}>Open Production Orders</div>
                     <div style={{ fontSize: '1.6rem', fontWeight: 700 }}>{overview.wip?.open_orders ?? 0}</div>
                     <div style={{ fontSize: '0.78rem', opacity: 0.8 }}>
-                        WIP: {overview.wip?.produced_qty ?? 0} / {overview.wip?.planned_qty ?? 0}
+                        WIP: {overview.wip?.produced_qty ?? 0} / {overview.wip?.planned_qty ?? 0} m
                     </div>
                 </div>
                 <div className="card" style={{ margin: 0 }}>

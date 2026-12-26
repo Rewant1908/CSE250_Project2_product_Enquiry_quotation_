@@ -27,4 +27,10 @@ export const ADMIN_TABS = [
     'Manage Products',
     'AI Agents',
     'Manufacturing',
+    'Setup',
 ]
+
+/** Tabs that disappear when an owner switches the matching module off in Setup. */
+export const TAB_MODULE = {
+    1: 'insights', 2: 'insights', 3: 'sales', 4: 'sales', 5: 'purchasing', 6: 'purchasing', 7: 'sales', 9: 'ai_agents',
+}

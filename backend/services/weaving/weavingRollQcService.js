@@ -4,6 +4,7 @@
 
 import { recordAudit } from '../auditService.js';
 import { invalidatePortalCaches } from '../cacheInvalidation.js';
+import { lengthToMeters, lengthFromMeters, rateToPerMeter } from '../units.js';
 import {
     WeavingError,
     withTransaction,
@@ -229,6 +230,10 @@ async function syncRollToThan(conn, orgId, rollId) {
     );
     if (!roll) return null;
 
+    // `thans` is metres only; the roll keeps the order's own unit.
+    const stockLength = lengthToMeters(roll.measured_length, roll.unit);
+    const stockCost = rateToPerMeter(roll.unit_cost_snapshot, roll.unit);
+
     const policy = await getWeavingPolicy(conn, orgId);
     const targetStatus = targetThanStatusForRoll(roll.inspection_status, policy.sell_uninspected_grey);
 
@@ -243,10 +248,10 @@ async function syncRollToThan(conn, orgId, rollId) {
                 0,
                 roundNum(Number(existingThan.meter_length) - Number(existingThan.remaining_stock), 2)
             );
-            const nextLength = roundNum(Number(roll.measured_length), 2);
+            const nextLength = stockLength;
             if (nextLength + 1e-6 < soldMeters) {
                 throw new WeavingError(
-                    `Cannot adjust roll "${roll.roll_code}" length to ${nextLength}: ${soldMeters} already sold/deducted in warehouse stock`,
+                    `Cannot adjust roll "${roll.roll_code}" length to ${nextLength} m: ${soldMeters} m already sold/deducted in warehouse stock`,
                     409,
                     'ROLL_ALREADY_PARTIALLY_SOLD'
                 );
@@ -270,7 +275,7 @@ async function syncRollToThan(conn, orgId, rollId) {
                     nextLength,
                     nextRemaining,
                     nextLength > 0 && nextLength < 3 ? 1 : 0,
-                    roll.unit_cost_snapshot,
+                    stockCost,
                     roll.warehouse_location,
                     roll.than_id,
                     orgId,
@@ -284,8 +289,8 @@ async function syncRollToThan(conn, orgId, rollId) {
         return null;
     }
 
-    const costPerMeter = Number(roll.unit_cost_snapshot || 0);
-    const sellingPrice = roll.target_selling_price !== null ? Number(roll.target_selling_price) : costPerMeter;
+    const costPerMeter = stockCost ?? 0;
+    const sellingPrice = rateToPerMeter(roll.target_selling_price, roll.unit) ?? costPerMeter;
     const productId = roll.product_id || roll.const_product_id || null;
 
     const insThan = await conn.query(
@@ -304,11 +309,11 @@ async function syncRollToThan(conn, orgId, rollId) {
             roll.target_gsm ? Math.round(Number(roll.target_gsm)) : null,
             roll.order_number,
             roll.target_width_inches,
-            Number(roll.measured_length) < 3 ? 1 : 0,
-            roll.measured_length,
+            stockLength < 3 ? 1 : 0,
+            stockLength,
             costPerMeter,
             sellingPrice,
-            roll.measured_length,
+            stockLength,
             roll.warehouse_location || 'GREY_STORE',
             targetStatus,
             roll.roll_id,
@@ -329,7 +334,7 @@ async function syncRollToThan(conn, orgId, rollId) {
         [
             orgId,
             than_id,
-            roll.measured_length,
+            stockLength,
             roll.warehouse_location || 'GREY_STORE',
             roll.roll_id,
             `Grey fabric roll ${roll.roll_code} from ${roll.order_number} (${roll.inspection_status})`,
@@ -355,6 +360,8 @@ export async function receiveGreyRoll(pool, orgId, payload, actor = {}) {
         throw new WeavingError('production_order_id is required', 400);
     }
 
+    const idempotency_key = payload.idempotency_key ? String(payload.idempotency_key).trim().slice(0, 100) : null;
+
     return withTransaction(pool, async (conn) => {
         const [order] = await conn.query(
             `SELECT wpo.*, fc.product_id AS const_product_id
@@ -364,6 +371,14 @@ export async function receiveGreyRoll(pool, orgId, payload, actor = {}) {
             [production_order_id, orgId]
         );
         if (!order) throw new WeavingError('Production order not found in organization', 404);
+        if (idempotency_key) {
+            // The order row is locked, so a retry of the same tap waits here and then finds the first result.
+            const [dup] = await conn.query(
+                'SELECT * FROM weaving_grey_rolls WHERE organization_id = ? AND idempotency_key = ?',
+                [orgId, idempotency_key]
+            );
+            if (dup) return { ...dup, idempotentReplay: true };
+        }
         if (['draft', 'cancelled'].includes(order.status)) {
             throw new WeavingError(`Cannot receive grey roll from order in status "${order.status}"`, 409);
         }
@@ -395,8 +410,8 @@ export async function receiveGreyRoll(pool, orgId, payload, actor = {}) {
             `INSERT INTO weaving_grey_rolls
                 (organization_id, roll_code, production_order_id, construction_id, loom_id, beam_id, shift_entry_id,
                  product_id, measured_length, weight_kg, unit, warehouse_location, inspection_status, grade,
-                 unit_cost_snapshot, received_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uninspected', 'pending', ?, ?)`,
+                 unit_cost_snapshot, received_by, idempotency_key)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uninspected', 'pending', ?, ?, ?)`,
             [
                 orgId,
                 tempCode,
@@ -412,6 +427,7 @@ export async function receiveGreyRoll(pool, orgId, payload, actor = {}) {
                 warehouse_location,
                 unitCostSnapshot,
                 actor.user_id || null,
+                idempotency_key,
             ]
         );
         const roll_id = Number(ins.insertId);
@@ -816,8 +832,8 @@ export async function getOrderReconciliation(pool, orgId, orderId) {
         const shiftProduced = costing.produced_qty;
         const receivedRolls = costing.received_roll_qty;
         const acceptedQty = roundNum(rollAgg?.accepted_qty || 0, 2);
-        const warehouseRem = roundNum(rollAgg?.warehouse_remaining_qty || 0, 2);
-        const warehouseDed = roundNum(rollAgg?.warehouse_sold_or_deducted_qty || 0, 2);
+        const warehouseRem = lengthFromMeters(rollAgg?.warehouse_remaining_qty || 0, costing.unit);
+        const warehouseDed = lengthFromMeters(rollAgg?.warehouse_sold_or_deducted_qty || 0, costing.unit);
 
         const comparable = costing.yarn.units_comparable;
         const shiftWarp = roundNum(shiftYarnAgg?.shift_reported_warp || 0, 3);

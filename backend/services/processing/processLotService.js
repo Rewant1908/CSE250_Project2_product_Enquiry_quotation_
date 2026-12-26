@@ -20,6 +20,8 @@ import {
     toDateOnly,
     roundNum,
 } from '../weaving/weavingCommon.js';
+import { sqlMeters } from '../units.js';
+import { assertModuleOn, getModulesOff } from '../moduleService.js';
 import { PROCESSES, LOT_PROCESSES } from './processCatalogue.js';
 
 const OPEN_STATUSES = ['in_process', 'partially_received'];
@@ -197,6 +199,7 @@ export async function issueLot(pool, orgId, payload, actor = {}) {
             );
             if (dup) return { lot_id: dup.lot_id, idempotentReplay: true };
         }
+        await assertModuleOn(conn, orgId, process.code);
 
         let destination = `${process.name} floor`;
         if (supplierId) {
@@ -618,7 +621,8 @@ export async function listIssuableRolls(pool, orgId) {
 }
 
 export async function getManufacturingSummary(pool, orgId) {
-    const [lots, wip, weaving] = await Promise.all([
+    const [off, lots, wip, weaving] = await Promise.all([
+        getModulesOff(pool, orgId),
         pool.query(
             `SELECT process_type, COUNT(*) AS open_lots,
                     SUM(execution = 'job_work') AS job_work_lots,
@@ -642,7 +646,7 @@ export async function getManufacturingSummary(pool, orgId) {
         ),
         pool.query(
             `SELECT COUNT(*) AS open_lots, SUM(COALESCE(due_date < CURDATE(), 0)) AS overdue_lots,
-                    SUM(GREATEST(0, planned_qty - produced_qty)) AS wip_meters
+                    SUM(GREATEST(0, ${sqlMeters('(planned_qty - produced_qty)', 'unit')})) AS wip_meters
              FROM weaving_production_orders
              WHERE organization_id = ? AND status NOT IN ('completed','cancelled')`,
             [orgId]
@@ -653,7 +657,7 @@ export async function getManufacturingSummary(pool, orgId) {
     return PROCESSES.map(({ code, name, flow, engine, requires }) => {
         const row = engine === 'weaving' ? weaving[0] : lotMap.get(code);
         return {
-            code, name, flow, engine, requires: requires || null,
+            code, name, flow, engine, requires: requires || null, is_on: !off.has(code),
             open: Number(row?.open_lots || 0),
             overdue: Number(row?.overdue_lots || 0),
             job_work: Number(row?.job_work_lots || 0),

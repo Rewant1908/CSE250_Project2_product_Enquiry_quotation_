@@ -63,6 +63,11 @@ export const PERMISSION_ROLES = {
     WEAVING_INSPECT_QUALITY:   ['owner', 'admin', 'staff'],
     WEAVING_APPROVE_EXCEPTION: ['owner', 'admin'],
 
+    // Fabric Processing Vertical (dyeing, printing, finishing, job work …)
+    PROCESS_VIEW:              ['owner', 'admin', 'staff'],
+    PROCESS_OPERATE:           ['owner', 'admin', 'staff'],
+    PROCESS_APPROVE:           ['owner', 'admin'],
+
     // AI agents
     USE_AGENTS:               ['owner', 'admin'],
     USE_DEALER_AGENT:         ['owner', 'admin', 'dealer', 'user', 'staff'],

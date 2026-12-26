@@ -30,7 +30,7 @@ B2B textile wholesalers and grey-fabric mills do not operate like generic discre
 | **Automatic Dead-Stock Velocity** | Manual slow-moving stock reports | Trigger-backed `movement_speed` classifier (`new`, `fast`, `medium`, `slow`, `dead`) + liquidation clearance markdowns |
 | **Dealer Portal + WhatsApp Bot** | Separate third-party add-ons | Role-isolated **Dealer Cockpit** (tiered pricing, ageing stock offers, receivables ageing, Bilty/LR tracking, read-only Tax Invoices) + **WhatsApp Cloud API** bot |
 | **Multi-Agent AI Coordinator** | Read-only single chat widgets | **Coordinator Boss** + **13 specialist domains** backed by **77 tenant-scoped tools**, confirmation-gated production mutations, and SSE streaming ([Wiki](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Multi-Agent-AI-Coordinator)) |
-| **Multi-Tenant SaaS Isolation** | Single-company DB or complex setup | Shared-schema `organization_id` across **41 tables**, `AsyncLocalStorage` tenant context, `t:{orgId}:` Redis keys, audit logs, and SaaS billing |
+| **Multi-Tenant SaaS Isolation** | Single-company DB or complex setup | Shared-schema `organization_id` across **46 tables**, `AsyncLocalStorage` tenant context, `t:{orgId}:` Redis keys, audit logs, and SaaS billing |
 
 ---
 
@@ -49,7 +49,7 @@ Express 5 API Server (Node.js ESM)
   └── BullMQ Producer ──► Redis ──► Background Worker (backend/worker.js)
         │
         ▼
-MariaDB (41 tables, migrations 001–013, FOR UPDATE transactions, ACID triggers & CHECK constraints)
+MariaDB (46 tables, migrations 001–015, FOR UPDATE transactions, ACID triggers & CHECK constraints)
 ```
 
 ### Technology Stack
@@ -57,13 +57,13 @@ MariaDB (41 tables, migrations 001–013, FOR UPDATE transactions, ACID triggers
 | Layer | Implementation |
 |---|---|
 | **Backend** | Node.js (ESM), Express 5, Zod config validation, Pino structured logging |
-| **Database** | MariaDB (`mariadb` pool), **41 tables**, versioned SQL & JS migrations (`001`–`013`) in `backend/migrations/` |
+| **Database** | MariaDB (`mariadb` pool), **46 tables**, versioned SQL & JS migrations (`001`–`015`) in `backend/migrations/` |
 | **Cache & Queues** | Redis (`ioredis` / `redis`) + BullMQ worker (`backend/worker.js`), post-commit `invalidatePortalCaches()` |
 | **Auth & RBAC** | `bcrypt`, `jsonwebtoken` (HS256 with `org_id` & `role`), granular `PERMISSION_ROLES`, `scopeGuard` |
 | **AI Agents** | `@google/generative-ai` & `openai` SDK, SSE streaming, tenant-scoped `agent_memories` |
 | **Frontend** | React 19, Vite 8, Axios, `BroadcastChannel` + `useLiveSync`, modular components (`App.css` + `theme.css`) |
 | **Messaging** | Meta WhatsApp Cloud API (`/api/whatsapp`, `/webhooks/whatsapp`) |
-| **Testing & CI** | Node test runner (`node --test`), **29 suites / 133 automated tests**, ESLint, Vite build, k6 smoke test |
+| **Testing & CI** | Node test runner (`node --test`), **146 automated tests**, ESLint, Vite build, k6 smoke test |
 
 ---
 
@@ -80,7 +80,7 @@ MariaDB (41 tables, migrations 001–013, FOR UPDATE transactions, ACID triggers
 8. **Quotation Requests** (`QuotationHistory`) — Transactional quotation acceptance/decline, partial/full Bilty/LR dispatches, Tax Invoices, and Sales Return Credit Notes.
 9. **Manage Products** (`AdminProductManager`) — Catalogue CRUD with `hsn_code`, `min_order_qty`, `bale_price`, and `cut_price`.
 10. **AI Agents** (`AgentChat`) — SSE-streaming Coordinator Boss & specialists across wholesale, O2C, and weaving tools.
-11. **Weaving ERP** (`WeavingDashboard`) — Full grey-fabric weaving workspace (**Overview & Queue**, **Masters & Yarn Lots**, **Orders & Shifts**, **Warp Beams**, **Yarn Ledger & Trace**, **Grey Rolls & QC**, **Costing & Variance**; excluded from dealers).
+11. **Manufacturing** (`ManufacturingHub`) — Every textile process in one place. Bleaching, dyeing, printing, finishing, washing, coating and embroidery run on process lots (`ProcessLots`); spinning, knitting and garmenting are listed but not built yet. Weaving opens `WeavingDashboard`, the full grey-fabric weaving workspace (**Overview & Queue**, **Masters & Yarn Lots**, **Orders & Shifts**, **Warp Beams**, **Yarn Ledger & Trace**, **Grey Rolls & QC**, **Costing & Variance**; excluded from dealers).
 12. **SaaS Workspace Modal** (`SaasWorkspaceModal`) — Org branding, tax/currency config, team invitations, AI quota metering, WhatsApp credentials, audit log viewer, JSON export, and Super-Admin console.
 
 ### Dealer Portal (`role: 'dealer' | 'user' | 'staff'`)
@@ -110,7 +110,18 @@ Yarn Purchase / Opening Stock (yarn_specs + yarn_lots + 'receipt' yarn_movements
 
 ---
 
-## 6. Database Schema & Migrations (`001`–`013`)
+### Fabric processing (dyeing, printing, finishing …)
+
+```text
+Available rolls (`thans`) ─► Process lot (in-house or job worker) ─► Receipts (partial allowed) ─► QC ─► New rolls ─► Sale or next process
+```
+
+- Issuing deducts metres under a row lock and posts a `transfer`, so processing never affects sales velocity.
+- Cost per metre is an estimate until the lot closes. Closing fixes it: accepted metres absorb fabric, job charge, process costs, normal loss and rejects.
+- Loss more than 1% above the lot's expected loss needs an owner/admin and a written reason.
+- API: `/api/processing`. Job charges are included in roll cost but are not yet posted to supplier payables.
+
+## 6. Database Schema & Migrations (`001`–`015`)
 
 Managed via `backend/migrations/runner.js`:
 - `001_baseline` – `003_import_memory_files`: Core wholesale/O2C tables, triggers, and DB-backed `agent_memories`.
@@ -119,6 +130,8 @@ Managed via `backend/migrations/runner.js`:
 - `009_saas_layer` – `011_saas_billing`: SaaS plans, team invites, AI quota metering, `audit_logs`, per-tenant WhatsApp Cloud API config, SaaS billing/Khalti checkout.
 - `012_weaving_vertical`: Complete grey-fabric weaving schema (12 tables + `thans.stock_source` & `thans.weaving_roll_id`).
 - `013_acid_constraints`: Hardened DB triggers enforcing quotation stock availability (`SIGNAL SQLSTATE '45000'`) and immutable quotation lifecycle rules.
+- `014_repair_beam_consumption`: Rebuilds `weaving_beams.warp_qty_consumed` from the yarn ledger.
+- `015_processing_vertical`: Process lots, inputs, receipts, outputs and cost entries.
 
 ---
 
@@ -149,7 +162,7 @@ cd frontend && npm run dev    # Frontend SPA on http://localhost:5173
 
 ### 4. Run Automated Tests & Checks
 ```bash
-npm test                                  # 29 suites / 133 tests (Node test runner)
+npm test                                  # 146 tests (Node test runner)
 cd frontend && npm run build              # Vite production bundle check
 npm run backup                            # Compressed MariaDB backup to backups/
 k6 run tests/load/k6-erp-smoke.js         # Load test smoke script
@@ -163,7 +176,7 @@ In-depth documentation lives in the **[GitHub Wiki](https://github.com/Rewant190
 - **[Home](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki)** — System map & module navigation
 - **[Grey-Fabric Weaving ERP](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Grey-Fabric-Weaving-ERP)** — Masters, production queue, beams, loom shifts, roll QC, costing & variance
 - **[ACID & Cross-Portal Sync](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/ACID-and-Cross-Portal-Sync)** — Lock ordering, MariaDB triggers, cache invalidation, `BroadcastChannel` sync
-- **[Database Architecture](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Database)** — All 41 tables, migrations `001`–`013`, constraints & indexes
+- **[Database Architecture](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Database)** — All 46 tables, migrations `001`–`015`, constraints & indexes
 - **[Order-to-Cash & Procurement](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Order-to-Cash-and-Procurement)** — POs, Bale->Than breakdown, bundles, Bilty dispatch, Tax Invoices, FIFO collections & Credit Notes
 - **[Multi-Agent AI Coordinator](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Multi-Agent-AI-Coordinator)** — 13 specialists, 77 tools, confirmation gates, SSE runner & memory
 - **[Multi-Tenant SaaS & Security](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Security)** — RBAC permissions, `organization_id` isolation, SaaS billing, audit logs & WhatsApp Cloud API

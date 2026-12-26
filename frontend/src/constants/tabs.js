@@ -26,5 +26,5 @@ export const ADMIN_TABS = [
     'Quotation Requests',
     'Manage Products',
     'AI Agents',
-    'Weaving ERP',
+    'Manufacturing',
 ]

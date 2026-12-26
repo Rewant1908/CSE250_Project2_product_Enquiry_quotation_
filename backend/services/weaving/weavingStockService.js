@@ -38,7 +38,7 @@ async function validateLinkedTargets(conn, orgId, { production_order_id, beam_id
     let beam = null;
     if (beam_id) {
         const [row] = await conn.query(
-            `SELECT beam_id, beam_code, production_order_id, status
+            `SELECT beam_id, beam_code, production_order_id, status, warp_qty_consumed
              FROM weaving_beams
              WHERE beam_id = ? AND organization_id = ? FOR UPDATE`,
             [beam_id, orgId]

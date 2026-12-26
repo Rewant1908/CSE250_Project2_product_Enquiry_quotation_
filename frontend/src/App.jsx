@@ -20,7 +20,7 @@ import DealerDispatches     from './components/DealerDispatches'
 import Header               from './components/Header'
 import Footer               from './components/Footer'
 import SaasWorkspaceModal   from './components/SaasWorkspaceModal'
-import WeavingDashboard     from './components/weaving/WeavingDashboard'
+import ManufacturingHub     from './components/manufacturing/ManufacturingHub'
 import API                  from './api'
 import { USER_TABS, ADMIN_TABS } from './constants/tabs'
 // theme.css imported first so App.css admin styles always win on shared selectors
@@ -148,7 +148,7 @@ function App() {
     const isStaff = user.role === 'staff'
     const isInternal = isAdmin || isStaff
     const visibleTabs = isAdmin
-        ? ADMIN_TABS.map((label, idx) => ({ label, idx }))
+        ? [10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((idx) => ({ label: ADMIN_TABS[idx], idx })) // Manufacturing first
         : [
             { label: ADMIN_TABS[10], idx: 10 },
             { label: ADMIN_TABS[7], idx: 7 },
@@ -189,7 +189,7 @@ function App() {
                     )}
                     <span className="brand-copy">
                         <span className="brand-name">{brandName}</span>
-                        <span className="brand-sub">Textile Wholesale &amp; Weaving ERP · {String(user.plan || 'starter').toUpperCase()}</span>
+                        <span className="brand-sub">Textile Manufacturing &amp; Wholesale ERP · {String(user.plan || 'starter').toUpperCase()}</span>
                     </span>
                 </div>
                 <div className="userbar" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -230,7 +230,7 @@ function App() {
                     {resolvedTab === 7             && <QuotationHistory      user={user} />}
                     {isAdmin && resolvedTab === 8  && <AdminProductManager   user={user} />}
                     {isAdmin && resolvedTab === 9  && <AgentChat             user={user} />}
-                    {resolvedTab === 10            && <WeavingDashboard      user={user} />}
+                    {resolvedTab === 10            && <ManufacturingHub      user={user} />}
                 </TabErrorBoundary>
             </main>
             <footer className="admin-footer">
